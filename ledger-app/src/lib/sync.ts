@@ -52,6 +52,7 @@ export function subscribeRefresh(cb: () => void): () => void {
  * 把单条 outbox 记录冲到 Supabase。返回 true 表示成功 / 服务端已同步。
  * 4xx 视为"失败但不应重试"（数据问题，重试也救不回来），返回 true 让
  * 队列把它移除避免一直堵在前面卡后面的请求。
+ * 没连上（status 0）和服务端临时故障（5xx）返回 false，留着下次再发。
  */
 async function flushOne(entry: OutboxEntry): Promise<boolean> {
   // outbox 里的表名和行是运行时才知道的（而且不是每张表都有 id 列，比如 merchant_rules），
@@ -59,28 +60,28 @@ async function flushOne(entry: OutboxEntry): Promise<boolean> {
   const table = () => (supabase as unknown as SupabaseClient).from(entry.table)
   try {
     if (entry.op === 'insert' && entry.row) {
-      const { error } = await table().insert(entry.row)
-      if (error) return classifyError(entry, error)
+      const { error, status } = await table().insert(entry.row)
+      if (error) return classifyError(entry, error, status)
       return true
     }
     if (entry.op === 'update' && entry.row && entry.rowId) {
-      const { error } = await table()
+      const { error, status } = await table()
         .update(entry.row)
         .eq('id', entry.rowId)
-      if (error) return classifyError(entry, error)
+      if (error) return classifyError(entry, error, status)
       return true
     }
     if (entry.op === 'upsert' && entry.row) {
-      const { error } = await table()
+      const { error, status } = await table()
         .upsert(entry.row, entry.onConflict ? { onConflict: entry.onConflict } : undefined)
-      if (error) return classifyError(entry, error)
+      if (error) return classifyError(entry, error, status)
       return true
     }
     if (entry.op === 'delete' && entry.rowId) {
-      const { error } = await table()
+      const { error, status } = await table()
         .delete()
         .eq('id', entry.rowId)
-      if (error) return classifyError(entry, error)
+      if (error) return classifyError(entry, error, status)
       return true
     }
     // 不认识的 op，直接 drop 避免堵队列
@@ -104,14 +105,24 @@ export function isReplayedInsert(entry: OutboxEntry, err: DbError): boolean {
   return (err.details ?? '').startsWith('Key (id)=') || /_pkey"/.test(err.message ?? '')
 }
 
-function classifyError(entry: OutboxEntry, err: DbError): boolean {
-  // PostgREST 网络层错误一般有 message "Failed to fetch"；这种保留重试。
-  // 业务错误（PGRST 系列、约束违反等）则视为已确认失败，直接出队避免堵后续，
-  // 同时弹一个 toast 让用户感知（这条数据没存上）。
+/**
+ * 暂时性失败，留着下次再发：
+ * - status 0：fetch 本身失败（没网、信号差、超时、App 被切到后台），supabase-js 给的 code 是空的，
+ *   message 是 `TypeError: <浏览器原话>`——Chrome 是 Failed to fetch，iPhone 的 Safari 是 Load failed。
+ * - 5xx：网关出错、数据库暂时连不上之类，过一会儿再发就好。
+ * 拿不到 status 时只能看原话。
+ */
+export function isTransient(err: DbError, status?: number): boolean {
+  if (status === 0 || (typeof status === 'number' && status >= 500)) return true
   const msg = (err.message ?? '').toLowerCase()
-  if (msg.includes('failed to fetch') || msg.includes('network')) {
-    return false
-  }
+  return msg.includes('failed to fetch') || msg.includes('network') || msg.includes('load failed')
+}
+
+function classifyError(entry: OutboxEntry, err: DbError, status?: number): boolean {
+  // 网络没通 / 服务端临时故障：保留重试。
+  // 业务错误（4xx：PGRST 系列、约束违反等）则视为已确认失败，直接出队避免堵后续，
+  // 同时弹一个 toast 让用户感知（这条数据没存上）。
+  if (isTransient(err, status)) return false
   // 重发的插入：数据早就在服务端了，当成功出队，不弹「同步被拒」吓人。
   if (isReplayedInsert(entry, err)) return true
   // 把完整错误丢进 console，让用户在 DevTools 看具体哪个约束失败（PG 的

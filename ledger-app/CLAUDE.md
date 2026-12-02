@@ -224,7 +224,10 @@ React + Supabase 的多币种在线记账 PWA。前身：仓库根目录 `financ
 - `sync()`：先 push 后 pull，**`inFlight` 闸门防止并发同步重复推**。
   - **历史 bug（2026-05-29 修）**：之前写法是 `inFlight = (async () => { try{...} finally { inFlight = null } })()`，离线分支 IIFE 体内**没有 await**，整个体会同步跑完，`inFlight = null` 在外层 `inFlight = <iife>` 赋值前执行；结果离线 sync 一跑完 `inFlight` 反而被 resolved Promise 卡住，下次 sync 一直命中 `if (inFlight) return` 永远不再推。
   - **现写法**：`work.finally(() => { if (inFlight === work) inFlight = null })`，把闸门清理移到 IIFE 外的 .finally 链，两条路径都按预期清。回归用例 `does not get stuck in inFlight after an offline sync` 锁住这个不变式（`src/lib/sync.test.ts`）。
-- `classifyError`：网络错（message 含 "failed to fetch" / "network"）→ false 保留重试；其它（PGRST / CHECK / FK 等业务错）→ console.error 完整 err + showToast 6 秒 + return true 出队。
+- `classifyError`，按顺序判断：
+  1. `isTransient`：**status 0**（fetch 本身失败，supabase-js 给空 code + `TypeError: <浏览器原话>`）或 **5xx** → false 保留重试。拿不到 status 时看原话：Chrome「Failed to fetch」、Firefox「NetworkError…」、**iPhone Safari「Load failed」**。（2026-12-02 前只认前两种，iPhone 上网络一抖就把刚记的账当业务错删掉。）
+  2. `isReplayedInsert`：**插入撞主键**（23505 + details `Key (id)=` 或 message `_pkey"`）→ true 静默出队。主键是本地 UUID，撞主键说明上次其实写进去了、只是没收到回复（刚记完就切后台 / 被系统杀掉），不弹「同步被拒：23505」。upsert / update 的 23505 不算，照旧提示。
+  3. 其它 4xx（PGRST / CHECK / FK 等业务错）→ console.error 完整 err + showToast 6 秒 + return true 出队。
 
 ## 统计页（`src/pages/Charts.tsx`）
 五个 tab，Settings 里可独立开关：

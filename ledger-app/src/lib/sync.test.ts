@@ -189,6 +189,61 @@ describe('pushOutbox + classifyError', () => {
     expect(showToast).not.toHaveBeenCalled()
   })
 
+  it('iPhone network failure ("TypeError: Load failed", status 0) keeps entry for retry, no toast', async () => {
+    // fetch 本身失败时 supabase-js 返回的是 `TypeError: <浏览器原话>`、code 为空、status 0。
+    // Safari 的原话是 Load failed，以前不认，被当成业务错直接删了 —— 刚记的账就丢了。
+    outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 'a' } })
+    outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 'b' } })
+    supaState.results.push({
+      error: { message: 'TypeError: Load failed', details: '', hint: '', code: '' },
+      status: 0,
+    })
+    await pushOutbox()
+    const remaining = outbox.list()
+    expect(remaining).toHaveLength(2)
+    expect(remaining[0].retries).toBe(1)
+    expect(showToast).not.toHaveBeenCalled()
+  })
+
+  it('request timeout (AbortError, status 0) keeps entry for retry', async () => {
+    outbox.enqueue({ op: 'update', table: 'transactions', rowId: 't1', row: { amount: 9 } })
+    supaState.results.push({
+      error: {
+        message: 'AbortError: The operation was aborted.',
+        details: '',
+        hint: 'Request was aborted (timeout or manual cancellation)',
+        code: '',
+      },
+      status: 0,
+    })
+    await pushOutbox()
+    expect(outbox.list()).toHaveLength(1)
+    expect(showToast).not.toHaveBeenCalled()
+  })
+
+  it('server-side 5xx (gateway error, database unreachable) keeps entry for retry', async () => {
+    outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 'a' } })
+    supaState.results.push({
+      error: { code: 'PGRST001', message: 'Database client error. Retrying the connection.' },
+      status: 503,
+    })
+    await pushOutbox()
+    expect(outbox.list()).toHaveLength(1)
+    expect(showToast).not.toHaveBeenCalled()
+  })
+
+  it('4xx business error is still dropped with a toast', async () => {
+    outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 'a' } })
+    supaState.results.push({
+      error: { code: '23514', message: 'new row violates check constraint "transactions_amount_check"' },
+      status: 400,
+    })
+    await pushOutbox()
+    expect(outbox.list()).toEqual([])
+    expect(showToast).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(showToast).mock.calls[0][0]).toContain('23514')
+  })
+
   it('business error (RLS / 23505) drops entry, fires toast, continues', async () => {
     outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 'bad' } })
     outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 'good' } })

@@ -60,27 +60,27 @@ async function flushOne(entry: OutboxEntry): Promise<boolean> {
   try {
     if (entry.op === 'insert' && entry.row) {
       const { error } = await table().insert(entry.row)
-      if (error) return classifyError(error)
+      if (error) return classifyError(entry, error)
       return true
     }
     if (entry.op === 'update' && entry.row && entry.rowId) {
       const { error } = await table()
         .update(entry.row)
         .eq('id', entry.rowId)
-      if (error) return classifyError(error)
+      if (error) return classifyError(entry, error)
       return true
     }
     if (entry.op === 'upsert' && entry.row) {
       const { error } = await table()
         .upsert(entry.row, entry.onConflict ? { onConflict: entry.onConflict } : undefined)
-      if (error) return classifyError(error)
+      if (error) return classifyError(entry, error)
       return true
     }
     if (entry.op === 'delete' && entry.rowId) {
       const { error } = await table()
         .delete()
         .eq('id', entry.rowId)
-      if (error) return classifyError(error)
+      if (error) return classifyError(entry, error)
       return true
     }
     // 不认识的 op，直接 drop 避免堵队列
@@ -91,7 +91,20 @@ async function flushOne(entry: OutboxEntry): Promise<boolean> {
   }
 }
 
-function classifyError(err: { message?: string; code?: string; details?: string; hint?: string }): boolean {
+type DbError = { message?: string; code?: string; details?: string | null; hint?: string | null }
+
+/**
+ * 插入撞上的是主键：说明这一行上次其实已经写进去了，只是 App 没收到回复
+ * （刚记完就切到后台 / 被系统杀掉 / 回复路上断网），这条留在队列里又发了一次。
+ * 主键是本地生成的 UUID，撞主键只可能是「同一行已经在了」。
+ * PostgREST 会在 details 里写 `Key (id)=(…) already exists.`，message 里写约束名 `xxx_pkey`。
+ */
+export function isReplayedInsert(entry: OutboxEntry, err: DbError): boolean {
+  if (entry.op !== 'insert' || err.code !== '23505') return false
+  return (err.details ?? '').startsWith('Key (id)=') || /_pkey"/.test(err.message ?? '')
+}
+
+function classifyError(entry: OutboxEntry, err: DbError): boolean {
   // PostgREST 网络层错误一般有 message "Failed to fetch"；这种保留重试。
   // 业务错误（PGRST 系列、约束违反等）则视为已确认失败，直接出队避免堵后续，
   // 同时弹一个 toast 让用户感知（这条数据没存上）。
@@ -99,6 +112,8 @@ function classifyError(err: { message?: string; code?: string; details?: string;
   if (msg.includes('failed to fetch') || msg.includes('network')) {
     return false
   }
+  // 重发的插入：数据早就在服务端了，当成功出队，不弹「同步被拒」吓人。
+  if (isReplayedInsert(entry, err)) return true
   // 把完整错误丢进 console，让用户在 DevTools 看具体哪个约束失败（PG 的
   // check_violation 23514 会带 constraint name；FK 23503 会带表名等）。
   console.error('[sync] outbox entry rejected by supabase', err)

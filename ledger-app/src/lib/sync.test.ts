@@ -7,11 +7,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 //   { error: null }                        ← 推送成功
 //   { error: { message: 'Failed to fetch' } } ← 网络层错（保留重试）
 //   { error: { code: '23505', message: '...' } } ← 业务错（删队 + toast）
+// 需要时带上 status（真实的 supabase-js 结果里有；fetch 本身失败时是 0）。
 //
 // chain 实现：from(table).insert(row) / .update(row).eq(id) / .upsert(row, opts)
-// / .delete().eq(id) 都返回 Promise<{ error }>。
+// / .delete().eq(id) 都返回 Promise<{ error, status? }>。
 const supaState = {
-  results: [] as Array<{ error: unknown }>,
+  results: [] as Array<{ error: unknown; status?: number }>,
   fromCalls: [] as Array<{ table: string; op: string; args: unknown[] }>,
 }
 
@@ -197,6 +198,48 @@ describe('pushOutbox + classifyError', () => {
     expect(outbox.list()).toEqual([])
     expect(showToast).toHaveBeenCalledTimes(1)
     expect(vi.mocked(showToast).mock.calls[0][0]).toContain('同步被拒')
+    expect(vi.mocked(showToast).mock.calls[0][0]).toContain('23505')
+  })
+
+  it('replayed insert that hits the primary key was already saved last time: drop it quietly', async () => {
+    // 上一次其实写进去了，只是 App 没收到回复（被切到后台 / 被系统杀掉），这条留在队列里又发了一次。
+    // 主键是本地生成的 UUID，撞主键只可能是「同一行已经在了」，不该吓用户说没存上。
+    outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 't1' } })
+    outbox.enqueue({ op: 'insert', table: 'transactions', row: { id: 't2' } })
+    supaState.results.push({
+      error: {
+        code: '23505',
+        message: 'duplicate key value violates unique constraint "transactions_pkey"',
+        details: 'Key (id)=(t1) already exists.',
+        hint: null,
+      },
+      status: 409,
+    })
+    supaState.results.push({ error: null, status: 201 })
+    await pushOutbox()
+    expect(outbox.list()).toEqual([])
+    expect(supaState.fromCalls.filter((c) => c.op === 'insert')).toHaveLength(2)
+    expect(showToast).not.toHaveBeenCalled()
+  })
+
+  it('23505 on an upsert is a real conflict, still reported', async () => {
+    outbox.enqueue({
+      op: 'upsert',
+      table: 'budgets',
+      row: { id: 'b1', amount: 100 },
+      onConflict: 'user_id,period,category_id',
+    })
+    supaState.results.push({
+      error: {
+        code: '23505',
+        message: 'duplicate key value violates unique constraint "budgets_pkey"',
+        details: 'Key (id)=(b1) already exists.',
+      },
+      status: 409,
+    })
+    await pushOutbox()
+    expect(outbox.list()).toEqual([])
+    expect(showToast).toHaveBeenCalledTimes(1)
     expect(vi.mocked(showToast).mock.calls[0][0]).toContain('23505')
   })
 

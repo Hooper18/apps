@@ -118,6 +118,7 @@ React + Supabase 的多币种在线记账 PWA。前身：仓库根目录 `financ
 ## 已知坑位
 - `database.types.ts` 是**手写**，未用 `supabase gen types`；改 schema 需手动同步。
 - categories / budgets 无 `updated_at` 列。
+- **服务端一次最多回 1000 行**（这个 Supabase 项目的 PostgREST `max_rows`，2026-12-09 查过）。超过就静默截断、不报错。会超过 1000 行的读（现在只有流水：`useTransactions`、导出 CSV）一律用 `lib/fetchAllRows` 分页拉：查询最后按 `id` 排（顺序固定、翻页不漏不重），select 里要有 `id`（去重靠它），任何一页出错整体算失败、别拿半截覆盖缓存。2026-12-09 前没分页，超过 1000 笔后最旧的账在 App 里看不到。类目、预算、令牌行数很少，没分页。
 
 ## 界面与安全区（2026-11-12 按 Apple HIG 翻新）
 
@@ -240,7 +241,7 @@ React + Supabase 的多币种在线记账 PWA。前身：仓库根目录 `financ
 恩格尔系数的"食品"按 `FOOD_CATEGORY_NAMES` set（中英对照，含 `三餐 / 零食 / 水果 / Meals / Snacks / Fruits`）匹配类目名聚合；ⓘ 展开会列出这些类目让用户知道分组规则。
 
 ## 测试基建（`vitest` + `@testing-library/react` + Playwright）
-- **单元 / 组件**：`vitest run`（共 25 文件 / 219 用例），覆盖 lib 全部纯逻辑、所有 hooks、各 contexts、关键组件（AddTransaction / TransactionSheet / ToastHost / OfflineBanner / PasswordInput）。
+- **单元 / 组件**：`vitest run`（2026-12-09 共 41 文件 / 421 用例），覆盖 lib 全部纯逻辑、所有 hooks、各 contexts、关键组件（AddTransaction / TransactionSheet / ToastHost / OfflineBanner / PasswordInput）。
   - `vitest.config.ts` 独立于 `vite.config.ts`，避开 PWA 插件在 jsdom 里的副作用。`tsconfig.test.json` 给编辑器；构建 `tsconfig.app.json` 排除 test 文件。
   - `.env.test` 提供 stub Supabase URL（mock 不命中真实服务）。
   - 跨用例 `navigator.onLine` 用 `Object.defineProperty` 直接覆盖，避免 `vi.spyOn` 的 getter mockRestore 在 jsdom 里清不回 prototype（spyOn restore 后会返回 undefined）。

@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase'
+import { fetchAllRows } from '../lib/fetchAllRows'
 import { formatExchangeRate } from './format'
 
 export type ExportRange = 'all' | 'thisMonth' | 'custom'
@@ -24,6 +25,7 @@ function todayStr(): string {
 }
 
 interface TxRow {
+  id: string
   type: string
   amount: number
   currency: string
@@ -41,27 +43,39 @@ export async function exportTransactionsCsv(options: ExportOptions): Promise<{
   try {
     const { userId, baseCurrency, range, customFrom, customTo } = options
 
-    let query = supabase
-      .from('transactions')
-      .select('type, amount, currency, description, date, exchange_rate, categories(name, icon)')
-      .eq('user_id', userId)
-      .order('date', { ascending: false })
-      .order('created_at', { ascending: false })
-
+    // 日期范围只算一次，每一页都用同一个
+    let dateGte: string | null = null
+    let dateLt: string | null = null
+    let dateLte: string | null = null
     if (range === 'thisMonth') {
       const now = new Date()
       const year = now.getFullYear()
       const month = now.getMonth() + 1
-      const start = `${year}-${String(month).padStart(2, '0')}-01`
+      dateGte = `${year}-${String(month).padStart(2, '0')}-01`
       const nm = month === 12 ? 1 : month + 1
       const ny = month === 12 ? year + 1 : year
-      const end = `${ny}-${String(nm).padStart(2, '0')}-01`
-      query = query.gte('date', start).lt('date', end)
+      dateLt = `${ny}-${String(nm).padStart(2, '0')}-01`
     } else if (range === 'custom' && customFrom && customTo) {
-      query = query.gte('date', customFrom).lte('date', customTo)
+      dateGte = customFrom
+      dateLte = customTo
     }
 
-    const { data, error } = await query
+    // 服务端一次最多回 1000 行，要一页一页拉（同 useTransactions），否则「全部」只导出最新的 1000 笔。
+    // 选上 id：排序兜底和翻页去重都靠它。
+    const { data, error } = await fetchAllRows((from, to) => {
+      let query = supabase
+        .from('transactions')
+        .select('id, type, amount, currency, description, date, exchange_rate, categories(name, icon)')
+        .eq('user_id', userId)
+      if (dateGte) query = query.gte('date', dateGte)
+      if (dateLt) query = query.lt('date', dateLt)
+      if (dateLte) query = query.lte('date', dateLte)
+      return query
+        .order('date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to)
+    })
 
     if (error) return { success: false, error: error.message }
     if (!data || data.length === 0) return { success: true, rowCount: 0 }

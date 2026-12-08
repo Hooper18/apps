@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext'
 import { recordSync, readSync } from '../lib/lastSync'
 import { loadCache, saveCache } from '../lib/dataCache'
 import { subscribeRefresh, sync as runSync } from '../lib/sync'
+import { fetchAllRows } from '../lib/fetchAllRows'
 import * as outbox from '../lib/outbox'
 import type { Database } from '../lib/database.types'
 
@@ -29,9 +30,10 @@ function normalizeTwd(rows: DbTransaction[]): DbTransaction[] {
 }
 
 /**
- * 全量加载用户的所有 transactions 一次进内存 + localStorage。数据量小
- * （一年几百条 transaction，每条 < 200B），过滤、聚合都在 JS 里做，
- * 比按月一次 query 更适合离线场景 —— 切换月份不需要再打 Supabase。
+ * 全量加载用户的所有 transactions 进内存 + localStorage。数据量不大
+ * （一年一两千条），过滤、聚合都在 JS 里做，比按月一次 query 更适合
+ * 离线场景 —— 切换月份不需要再打 Supabase。服务端一次最多回 1000 行，
+ * 所以是一页一页拉全的（`lib/fetchAllRows`）。
  *
  * 写操作走 outbox：先更新本地 state + cache 让 UI 立刻反应，再异步推
  * 服务器。离线时也能记账，恢复网络后自动同步。
@@ -59,12 +61,18 @@ export function useTransactions() {
       return
     }
     setError(null)
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*')
-      .eq('user_id', user.id)
-      .order('date', { ascending: false })
-      .order('created_at', { ascending: false })
+    // 服务端一次最多回 1000 行，必须分页拉，否则超过 1000 笔后最旧的账会被截掉。
+    // 排序最后加 id：同一天、同一时刻记的几笔顺序才固定，翻页不漏不重。
+    const { data, error } = await fetchAllRows<DbTransaction>((from, to) =>
+      supabase
+        .from('transactions')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to),
+    )
     if (error) setError(error.message)
     if (!error && data) {
       // 把服务端数据跟 outbox 里 pending 的本地写入合并 —— 兜底防 SW

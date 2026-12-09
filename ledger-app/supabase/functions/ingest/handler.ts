@@ -169,33 +169,33 @@ export function buildPushPayloads(inserted: Inserted[]): PushPayload[] {
   }))
 }
 
-/** 给这个用户的每台已订阅设备发推送。任何失败都不影响入账，只在返回值里报个数。 */
-async function pushAll(db: Db, userId: string, payloads: PushPayload[]): Promise<number> {
+/**
+ * 给这个用户的每台已订阅设备发推送。任何失败都不影响入账，只在返回值里报个数。
+ * subs 是早就发出去的「读订阅」（和别的查库一起发的）；null 表示读不到订阅表（比如 004 迁移还没跑），当作没有订阅。
+ */
+async function pushAll(db: Db, subs: Promise<PushSubscriptionRow[] | null>, payloads: PushPayload[]): Promise<number> {
   if (payloads.length === 0) return 0
+  const list = await subs
+  if (!list) return 0
   let sent = 0
-  try {
-    const subs = await db.listPushSubscriptions(userId)
-    for (const sub of subs) {
-      for (const payload of payloads) {
-        let outcome: 'ok' | 'gone' | 'error'
+  for (const sub of list) {
+    for (const payload of payloads) {
+      let outcome: 'ok' | 'gone' | 'error'
+      try {
+        outcome = await db.sendPush(sub, JSON.stringify(payload))
+      } catch {
+        outcome = 'error'
+      }
+      if (outcome === 'ok') sent += 1
+      if (outcome === 'gone') {
         try {
-          outcome = await db.sendPush(sub, JSON.stringify(payload))
+          await db.deletePushSubscription(sub.id)
         } catch {
-          outcome = 'error'
+          // 删不掉下次再删
         }
-        if (outcome === 'ok') sent += 1
-        if (outcome === 'gone') {
-          try {
-            await db.deletePushSubscription(sub.id)
-          } catch {
-            // 删不掉下次再删
-          }
-          break // 这台设备的订阅没了，后面的也不用发
-        }
+        break // 这台设备的订阅没了，后面的也不用发
       }
     }
-  } catch {
-    // 读不到订阅表（比如 004 迁移还没跑）：当作没有订阅
   }
   return sent
 }
@@ -211,11 +211,12 @@ export async function handleIngest(req: IngestRequest, db: Db, now: Date): Promi
   const parsed = normalizeRequest(req.body, now)
   if (!parsed.ok) return { status: 400, body: { ok: false, error: parsed.error } }
 
-  await db.touchToken(who.token_id)
-  const categories = await db.listCategories(who.user_id)
-  const ruleRows = await db.listRules(who.user_id)
-
   if (parsed.mode === 'learn') {
+    const [, categories, ruleRows] = await Promise.all([
+      db.touchToken(who.token_id),
+      db.listCategories(who.user_id),
+      db.listRules(who.user_id),
+    ])
     const items = parsed.learnItems
     if (items.length === 0) return { status: 200, body: { ok: true, learned: 0 } }
     const dates = items.map((i) => i.date).sort()
@@ -225,25 +226,31 @@ export async function handleIngest(req: IngestRequest, db: Db, now: Date): Promi
     return { status: 200, body: { ok: true, learned: learned.length } }
   }
 
+  // 用户要付完几秒内收到提醒（2026-12-09）：后台每查一次库要 0.1～0.4 秒，互不依赖的几件事一起发出去——
+  // 记令牌使用时间、读类目、读商户记忆、查哪些交易号已经记过、读推送订阅、查汇率（人民币以外的币种）。
+  const ids = parsed.items.flatMap((i) => (i.ok && i.external_id ? [i.external_id] : []))
+  const currencies = [...new Set(parsed.items.flatMap((i) => (i.ok && i.currency !== 'CNY' ? [i.currency] : [])))]
+  const rates = new Map(
+    currencies.map((c) => [c, db.getRate(c).then((rate) => (rate && rate > 0 ? rate : null), () => null)] as const),
+  )
+  const subs = db.listPushSubscriptions(who.user_id).then(
+    (rows) => rows,
+    () => null,
+  )
+  const [, categories, ruleRows, existing] = await Promise.all([
+    db.touchToken(who.token_id),
+    db.listCategories(who.user_id),
+    db.listRules(who.user_id),
+    ids.length ? db.findExistingExternalIds(who.user_id, parsed.source, ids) : Promise.resolve([] as string[]),
+  ])
+
   const rules = new Map(ruleRows.map((r) => [r.merchant_key, r.category_id]))
   const categoryName = new Map(categories.map((c) => [c.id, c.name]))
+  const seen = new Set(existing)
 
-  const ids = parsed.items.flatMap((i) => (i.ok && i.external_id ? [i.external_id] : []))
-  const seen = new Set(ids.length ? await db.findExistingExternalIds(who.user_id, parsed.source, ids) : [])
-
-  const rateCache = new Map<string, number | null>()
   async function rateFor(currency: string): Promise<number | null> {
     if (currency === 'CNY') return null // 和本位币相同，不存快照
-    if (!rateCache.has(currency)) {
-      let rate: number | null = null
-      try {
-        rate = await db.getRate(currency)
-      } catch {
-        rate = null
-      }
-      rateCache.set(currency, rate && rate > 0 ? rate : null)
-    }
-    return rateCache.get(currency) ?? null
+    return (await rates.get(currency)) ?? null
   }
 
   const results: ItemResult[] = []
@@ -317,7 +324,7 @@ export async function handleIngest(req: IngestRequest, db: Db, now: Date): Promi
     message = parts.join('，')
   }
 
-  const pushed = await pushAll(db, who.user_id, buildPushPayloads(inserted))
+  const pushed = await pushAll(db, subs, buildPushPayloads(inserted))
 
   return { status: 200, body: { ok: true, inserted: insertedCount, duplicates, errors, pushed, results, message } }
 }

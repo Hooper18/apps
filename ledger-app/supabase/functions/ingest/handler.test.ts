@@ -393,3 +393,84 @@ describe('timingBody', () => {
     expect(timingBody(812.4, 640.2, { db: 0, push: 0, rate: 0 })).toMatchObject({ cold_boot_ms: 640 })
   })
 })
+
+describe('speed', () => {
+  // 2026-12-09 实测：后台每查一次库要 0.1～0.4 秒，一笔付款原来要一次等一次查 7 次
+  it('sends the independent database reads together instead of one after another', async () => {
+    const started: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      release()
+    }, 300)
+    const together = ['touchToken', 'listCategories', 'listRules', 'findExistingExternalIds', 'listPushSubscriptions']
+    for (const name of together) {
+      const original = (db as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[name].bind(db)
+      ;(db as unknown as Record<string, unknown>)[name] = async (...args: unknown[]) => {
+        started.push(name)
+        if (started.length === together.length) release()
+        await gate // 一次等一次的话，第一次就卡在这里，要等 300 毫秒超时才放行
+        return original(...args)
+      }
+    }
+    db.subs = [{ id: 's1', endpoint: 'https://push.example/1', p256dh: 'k', auth: 'a' }]
+    const item = {
+      external_id: 'tx-fast',
+      amount: '9.90',
+      currency: 'CNY',
+      merchant: 'DEMO CAFE',
+      date: '2026-11-14',
+      occurred_at: '2026-11-14T13:15:15+08:00',
+    }
+    const res = await handleIngest(req({ source: 'wechat', items: [item] }), db, NOW)
+    clearTimeout(timer)
+    expect(timedOut).toBe(false)
+    expect([...started].sort()).toEqual([...together].sort())
+    expect(res.body).toMatchObject({ inserted: 1, pushed: 1 })
+  })
+
+  it('looks up the exchange rate at the same time as the database reads', async () => {
+    let rateStartedBeforeReadsFinished = false
+    let readsDone = false
+    const listRules = db.listRules.bind(db)
+    db.listRules = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      readsDone = true
+      return listRules()
+    }
+    const getRate = db.getRate.bind(db)
+    db.getRate = async (currency: string) => {
+      rateStartedBeforeReadsFinished = !readsDone
+      return getRate(currency)
+    }
+    const item = { external_id: 'tx-myr', amount: '4.00', currency: 'MYR', merchant: 'NEW SHOP', date: '2026-11-14', occurred_at: '2026-11-14T13:15:15+08:00' }
+    const res = await handleIngest(req({ source: 'tng', items: [item] }), db, NOW)
+    expect(res.body).toMatchObject({ inserted: 1 })
+    expect(db.rows[0].exchange_rate).toBe(0.61)
+    expect(rateStartedBeforeReadsFinished).toBe(true)
+  })
+
+  it('counts overlapping calls of the same kind once: wall time, not the sum', async () => {
+    let t = 0
+    let finishCategories!: () => void
+    let finishRules!: () => void
+    const stub = {
+      listCategories: () => new Promise((resolve) => (finishCategories = () => resolve(cats))),
+      listRules: () => new Promise((resolve) => (finishRules = () => resolve([]))),
+    } as unknown as Db
+    const spent: Spent = { db: 0, push: 0, rate: 0 }
+    const timed = timeDb(stub, spent, () => t)
+    const a = timed.listCategories('u1') // t = 0 开始
+    t = 10
+    const b = timed.listRules('u1') // t = 10 开始
+    t = 100
+    finishCategories()
+    await a // t = 100 结束，listRules 还在跑
+    t = 150
+    finishRules()
+    await b // t = 150 结束
+    expect(spent.db).toBe(150) // 从 0 忙到 150；不是 100 + 140
+  })
+})

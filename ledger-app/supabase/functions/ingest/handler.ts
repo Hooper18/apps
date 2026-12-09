@@ -54,6 +54,50 @@ export interface Db {
   deletePushSubscription(id: string): Promise<void>
 }
 
+/** 一个请求里各类调用累计花了多少毫秒。index.ts 放进回话的 timing，电脑同步记进日志，查「付完多久收到提醒」时间花在哪。 */
+export interface Spent {
+  db: number
+  push: number
+  rate: number
+}
+
+/**
+ * 给 Db 的每个方法包一层计时：发推送算 push，查汇率算 rate，其余（查库写库）都算 db。结果和报错原样传回。
+ * 同一类调用重叠时（一起发出去的几次查库）算墙上时间：从第一次开始忙到最后一次结束，不把几次加起来。
+ * 用 Proxy 包：类写的 Db（方法里用 this）照样能用，以后 Db 加了方法也自动计时。
+ */
+export function timeDb(base: Db, spent: Spent, clock: () => number = () => performance.now()): Db {
+  const running: Spent = { db: 0, push: 0, rate: 0 }
+  const busySince: Spent = { db: 0, push: 0, rate: 0 }
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver)
+      if (typeof value !== 'function') return value
+      const bucket: keyof Spent = prop === 'sendPush' ? 'push' : prop === 'getRate' ? 'rate' : 'db'
+      return async (...args: unknown[]) => {
+        if (running[bucket]++ === 0) busySince[bucket] = clock()
+        try {
+          return await value.apply(target, args)
+        } finally {
+          if (--running[bucket] === 0) spent[bucket] += clock() - busySince[bucket]
+        }
+      }
+    },
+  })
+}
+
+/** 回话里的 timing：都取整到毫秒；cold_boot_ms 只在这个后台实例接的第一个请求里有。 */
+export function timingBody(totalMs: number, coldBootMs: number | null, spent: Spent): Record<string, number> {
+  const out: Record<string, number> = {
+    total_ms: Math.round(totalMs),
+    db_ms: Math.round(spent.db),
+    push_ms: Math.round(spent.push),
+    rate_ms: Math.round(spent.rate),
+  }
+  if (coldBootMs !== null) out.cold_boot_ms = Math.round(coldBootMs)
+  return out
+}
+
 export interface IngestRequest {
   method: string
   header(name: string): string | null

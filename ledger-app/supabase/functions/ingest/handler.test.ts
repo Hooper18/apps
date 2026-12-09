@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { handleIngest, sha256Hex, type Db, type IngestRow, type PushSubscriptionRow } from './handler.ts'
+import { handleIngest, sha256Hex, timeDb, timingBody, type Db, type IngestRow, type PushSubscriptionRow, type Spent } from './handler.ts'
 import type { CategoryLite, TxLite } from './logic.ts'
 
 const TOKEN = 'lgr_test-token'
@@ -326,5 +326,70 @@ describe('learn', () => {
   it('handles a learn request with nothing usable', async () => {
     const res = await handleIngest(req({ mode: 'learn', items: [{ merchant: '', date: 'x' }] }), db, NOW)
     expect(res.body).toMatchObject({ ok: true, learned: 0 })
+  })
+})
+
+describe('timeDb', () => {
+  const phone = { id: 's1', endpoint: 'https://push.example/1', p256dh: 'k', auth: 'a' }
+
+  it('adds up the time per kind of call and passes results and errors through', async () => {
+    let t = 0
+    const stub = {
+      async listCategories() {
+        t += 30
+        return cats
+      },
+      async sendPush() {
+        t += 400
+        return 'ok' as const
+      },
+      async getRate() {
+        t += 50
+        return 0.61
+      },
+      async touchToken() {
+        t += 10
+        throw new Error('boom')
+      },
+    } as unknown as Db
+    const spent: Spent = { db: 0, push: 0, rate: 0 }
+    const timed = timeDb(stub, spent, () => t)
+    expect(await timed.listCategories('u1')).toBe(cats)
+    expect(await timed.sendPush(phone, '{}')).toBe('ok')
+    expect(await timed.getRate('MYR')).toBe(0.61)
+    await expect(timed.touchToken('tok1')).rejects.toThrow('boom')
+    expect(spent).toEqual({ db: 40, push: 400, rate: 50 })
+  })
+
+  it('keeps a class-based Db working (its methods use this) and times a whole ingest', async () => {
+    db.subs = [phone]
+    let t = 0
+    const spent: Spent = { db: 0, push: 0, rate: 0 }
+    const item = {
+      external_id: 'tx-9',
+      amount: '12.00',
+      currency: 'CNY',
+      merchant: 'DEMO CAFE',
+      date: '2026-11-14',
+      occurred_at: '2026-11-14T13:15:15+08:00',
+    }
+    const res = await handleIngest(req({ source: 'wechat', items: [item] }), timeDb(db, spent, () => (t += 1)), NOW)
+    expect(res.body).toMatchObject({ inserted: 1, pushed: 1 })
+    expect(db.rows).toHaveLength(1)
+    expect(spent.push).toBe(1) // 每次调用前后各读一次时钟，时钟每读一次走 1
+    expect(spent.db).toBeGreaterThan(0)
+    expect(spent.rate).toBe(0) // 人民币不查汇率
+  })
+})
+
+describe('timingBody', () => {
+  it('rounds to whole milliseconds and reports a cold boot only when there was one', () => {
+    expect(timingBody(812.4, null, { db: 301.6, push: 499.5, rate: 0 })).toEqual({
+      total_ms: 812,
+      db_ms: 302,
+      push_ms: 500,
+      rate_ms: 0,
+    })
+    expect(timingBody(812.4, 640.2, { db: 0, push: 0, rate: 0 })).toMatchObject({ cold_boot_ms: 640 })
   })
 })

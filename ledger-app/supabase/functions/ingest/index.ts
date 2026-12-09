@@ -3,11 +3,11 @@
 // 部署时要关掉平台自带的 JWT 校验，鉴权靠个人令牌（App 的 设置 → 自动记账 里生成）：
 //   supabase functions deploy ingest --no-verify-jwt
 //
-// 这个文件只做三件事：读请求、用 service role 实现 Db 接口、把结果写回去。
+// 这个文件只做三件事：读请求、用 service role 实现 Db 接口、把结果写回去（回话里带 timing，见 handler.ts 的 timeDb）。
 // 业务规则都在 handler.ts / logic.ts，本地用 vitest 测。
 
 import { createClient } from 'npm:@supabase/supabase-js@2'
-import { handleIngest, type Db, type IngestRow, type PushSubscriptionRow } from './handler.ts'
+import { handleIngest, timeDb, timingBody, type Db, type IngestRow, type PushSubscriptionRow, type Spent } from './handler.ts'
 import type { CategoryLite, TxLite } from './logic.ts'
 import { buildPushRequest, type VapidConfig } from './webpush.ts'
 
@@ -159,7 +159,15 @@ function json(status: number, body: unknown): Response {
   })
 }
 
+// 这个实例已经接过几个请求。实例刚起来时 performance.now() 从 0 开始算，
+// 所以第一个请求进来时读到的数，约等于冷启动（加载代码、建连接对象）花的时间。
+let served = 0
+
 Deno.serve(async (req) => {
+  const started = performance.now()
+  const coldBootMs = served === 0 ? started : null
+  served += 1
+  const spent: Spent = { db: 0, push: 0, rate: 0 }
   let body: unknown = null
   if (req.method === 'POST') {
     try {
@@ -169,10 +177,14 @@ Deno.serve(async (req) => {
     }
   }
   try {
-    const res = await handleIngest({ method: req.method, header: (name) => req.headers.get(name), body }, db, new Date())
-    return json(res.status, res.body)
+    const res = await handleIngest(
+      { method: req.method, header: (name) => req.headers.get(name), body },
+      timeDb(db, spent),
+      new Date(),
+    )
+    return json(res.status, { ...res.body, timing: timingBody(performance.now() - started, coldBootMs, spent) })
   } catch (e) {
     console.error('[ingest] failed', e)
-    return json(500, { ok: false, error: 'server_error' })
+    return json(500, { ok: false, error: 'server_error', timing: timingBody(performance.now() - started, coldBootMs, spent) })
   }
 })

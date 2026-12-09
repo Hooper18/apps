@@ -358,6 +358,72 @@ class RunTest(unittest.TestCase):
         self.go(now=ts(15, 23), log=lines.append, clock=lambda: ts(15, 1, 57) + 21 * 3600)
         self.assertIn("付款后 21.0 小时", lines[0])
 
+    def test_when_watching_logs_where_the_seconds_went(self):
+        # 2026-12-09 实测付完 4.6～9.5 秒才记上，要查时间花在哪：常驻时每次记上付款，把每一段单记一行
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0)}, f)
+        paid = ts(15, 1, 57)  # 样例里最新那笔付款
+        trigger = {
+            "start": paid + 2.5,  # 盯文件那边开始这次同步的时间
+            "mtimes": {self.db_path: paid + 1.0, self.db_path + "-wal": paid + 2.3, "chat-wal": paid + 2.4},
+        }
+        ticks = iter([paid + 2.8, paid + 2.8, paid + 4.4, paid + 4.5])  # 读完库、开始发、收到回话、写日志
+        server = {"total_ms": 900, "db_ms": 300, "push_ms": 500, "rate_ms": 0, "cold_boot_ms": 600}
+        lines = []
+        self.go(
+            now=ts(15, 3),
+            post=lambda url, token, payload: {"ok": True, "inserted": 2, "duplicates": 0, "pushed": 2, "timing": server},
+            log=lines.append,
+            clock=lambda: next(ticks),
+            trigger=trigger,
+        )
+        self.assertEqual(len(lines), 2)
+        self.assertIn("付款后 4.5 秒", lines[0])
+        for part in (
+            "写进电脑的库 +2.3",  # 付款库和它的 WAL 里最晚的修改时间；聊天库不算
+            "开始同步 +0.2",
+            "读库 +0.3",
+            "后台回话 +1.6",
+            "冷启动 0.6",
+            "后台处理 0.9",
+            "查库写库 0.3",
+            "推送 0.5",
+            "网络 0.1",  # 往返 1.6 减去后台处理 0.9、冷启动 0.6
+            "付款到提醒发出约 4.4 秒",
+        ):
+            self.assertIn(part, lines[1])
+
+    def test_the_breakdown_for_a_transfer_uses_the_chat_database(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0), "transfer_start": ts(14, 0)}, f)
+        paid = ts(15, 2, 30)  # 转账比样例里的付款都晚，是这次最新的一笔
+        trigger = {
+            "start": paid + 1.0,
+            "mtimes": {self.db_path: paid - 100, self.db_path + "-wal": paid - 50, "chat-wal": paid + 0.8},
+        }
+        # 读完付款库、发付款、收回话、读完聊天库、发转账、收回话、写日志
+        ticks = iter([paid + 1.1, paid + 1.1, paid + 1.5, paid + 1.9, paid + 1.9, paid + 2.6, paid + 2.7])
+        lines = []
+        self.go(
+            now=ts(15, 3),
+            read_transfers=lambda since, tz: [self.transfer("T1", paid)],
+            log=lines.append,
+            clock=lambda: next(ticks),
+            trigger=trigger,
+        )
+        self.assertEqual(len(lines), 2)
+        for part in ("写进电脑的库 +0.8", "开始同步 +0.2", "读库 +0.9", "后台回话 +0.7", "付款到提醒发出约 2.6 秒"):
+            self.assertIn(part, lines[1])
+        self.assertNotIn("后台处理", lines[1])  # 后台没回计时（旧版后台）就不写
+
+    def test_no_breakdown_for_runs_not_started_by_a_file_change(self):
+        # 刚启动、心跳、重试那几次没有「写库时间」，分段算不出来，就不记
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0)}, f)
+        lines = []
+        self.go(now=ts(15, 3), log=lines.append, trigger={})
+        self.assertEqual(len(lines), 1)
+
     def transfer(self, tid, when, amount="50.00"):
         stamp = datetime.fromtimestamp(when, TZ8)
         return {
@@ -880,6 +946,24 @@ class WatchTest(unittest.TestCase):
         self.pending_change = (1010.0, "chat", 2.0)
         self.go(80, paths=lambda: ["db", "db-wal", "chat"])
         self.assertEqual(len(self.runs), 2)
+
+    def test_tells_the_run_when_the_file_was_written_and_when_syncing_started(self):
+        # 查「付完多久收到提醒」时间花在哪：文件变了触发的同步，记下各文件的修改时间和开始同步的时间
+        trigger = {}
+        seen = []
+        self.pending_change = (1030.1, "db-wal", 1030.05)  # 微信 1030.05 写进一笔，下一次查看时发现
+        self.go(400, run_once=lambda: seen.append(dict(trigger)), trigger=trigger)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0], {})  # 刚启动那次不是文件变了触发的
+        self.assertEqual(seen[1]["mtimes"], {"db": 1.0, "db-wal": 1030.05})
+        self.assertAlmostEqual(seen[1]["start"], 1030.25 + 0.15, places=6)  # 1030.25 那一眼发现，再等 0.15 秒
+
+    def test_heartbeat_runs_carry_no_trigger_info(self):
+        trigger = {"start": 1.0}  # 上一次留下的，不能带到这次
+        seen = []
+        self.go(8, run_once=lambda: seen.append(dict(trigger)), trigger=trigger, poll=2.0, heartbeat=6.0)
+        self.assertGreaterEqual(len(seen), 2)
+        self.assertTrue(all(s == {} for s in seen), seen)
 
 
 if __name__ == "__main__":

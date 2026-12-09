@@ -345,6 +345,61 @@ def _ago(seconds: float) -> str:
     return f"{seconds / 3600:.1f} 小时"
 
 
+def _written_at(item: dict, mtimes: dict, config: dict) -> float | None:
+    """这一笔是什么时候写进电脑上的库的：付款看付款库和它的 WAL，转账看聊天库。取最晚的修改时间。"""
+    own = (config["db_path"], config["db_path"] + "-wal")
+    if item.get("kind") == "transfer":
+        times = [t for p, t in mtimes.items() if p not in own]
+    else:
+        times = [mtimes[p] for p in own if p in mtimes]
+    times = [t for t in times if t]  # 0 表示文件不存在
+    return max(times) if times else None
+
+
+def _breakdown(item: dict, written: float | None, start: float, ready: float, sent_at: float, done_at: float,
+               server: dict | None) -> str:
+    """把「付款 → 提醒发出」拆成几段，写进日志查时间花在哪。
+
+    2026-12-09 用户要付完 3 秒内收到提醒，实测「付款后」4.6～9.5 秒。时间点依次是：付款（微信的时间只到秒）→
+    电脑微信写进库（库文件的修改时间）→ 盯文件那边开始同步 → 读完库 → 收到后台回话（后台回话前已把提醒交给苹果）。
+    server 是后台回话里的 timing（毫秒）：cold_boot_ms 只在这个后台实例接的第一个请求里有。
+    """
+    paid = _stamp(item)
+
+    def gap(a: float, b: float) -> str:
+        return f"+{max(0.0, b - a):.1f}"
+
+    steps = ["付款"]
+    if written is not None:
+        steps += [f"微信写进电脑的库 {gap(paid, written)}", f"开始同步 {gap(written, start)}"]
+    else:
+        steps.append(f"开始同步 {gap(paid, start)}")
+    steps.append(f"读库 {gap(start, ready)}")
+    reply = f"后台回话 {gap(ready, done_at)}"
+    if server:
+        def sec(key: str) -> float:
+            try:
+                return float(server.get(key) or 0) / 1000
+            except (TypeError, ValueError):
+                return 0.0
+
+        inner = []
+        if server.get("cold_boot_ms") is not None:
+            inner.append(f"冷启动 {sec('cold_boot_ms'):.1f}")
+        detail = [f"查库写库 {sec('db_ms'):.1f}", f"推送 {sec('push_ms'):.1f}"]
+        if sec("rate_ms"):
+            detail.append(f"查汇率 {sec('rate_ms'):.1f}")
+        inner.append(f"后台处理 {sec('total_ms'):.1f}：" + "、".join(detail))
+        network = (done_at - sent_at) - sec("total_ms") - sec("cold_boot_ms")
+        inner.append(f"网络 {max(0.0, network):.1f}")
+        reply += "（" + "，".join(inner) + "）"
+    steps.append(reply)
+    return (
+        "分段：" + " → ".join(steps)
+        + f"；付款到提醒发出约 {max(0.0, done_at - paid):.1f} 秒（付款时间只到秒，第一段最多多算 1 秒）"
+    )
+
+
 def _check_config(config: dict, dry_run: bool = False) -> None:
     needed = REQUIRED if dry_run else REQUIRED + REQUIRED_TO_SEND
     missing = [k for k in needed if not config.get(k)]
@@ -368,6 +423,7 @@ def run(
     log=print,
     quiet_when_idle: bool = False,
     clock=time.time,
+    trigger: dict | None = None,
 ) -> dict:
     """同步一次。
 
@@ -375,6 +431,8 @@ def run(
     不给 read_payments 就用 open_db 现打开付款库读；不给 read_transfers 就不管转账。
     read_payments 读出的条目里 kind 为 report 的是「昨日记账日报」，不入账；reconcile 为真时拿它对账
     （要同时读转账才对：日报的支出里有转账）。
+    trigger 是常驻时 watch 填的：这次是文件变了触发的，就有 start（开始同步的时间）和 mtimes（各文件的修改时间），
+    记上了付款或转账时多写一行分段计时（_breakdown）。
     """
     _check_config(config, dry_run)
     now = int(time.time()) if now is None else now
@@ -427,6 +485,7 @@ def run(
             return _read_payments(open_db, config, since_ts, zone)
 
     found = read_payments(read_from, tz)
+    read_done = clock()
     payments = [p for p in found if p.get("kind") != "report"]
     reconciling = reconcile and read_transfers is not None
     reports = _reports_to_check(found, read_from, read_from_t, tz) if reconciling else []
@@ -449,20 +508,24 @@ def run(
     recon = state.get("recon") if state else None
     seen = dict(recon["seen"]) if recon else {}  # 日报说的那天 → 第一次看到这份日报的时间
     done = list(recon["done"]) if recon else []  # 对过的日子
+    posts: list[tuple[set, float, float, dict | None]] = []  # 每次请求：(发了哪几笔, 发出, 收到回话, 后台计时)
 
     def deliver(items):
         fresh = [p for p in items if p["external_id"] not in known]
         for i in range(0, len(fresh), CHUNK):
             chunk = fresh[i:i + CHUNK]
+            ids = [p["external_id"] for p in chunk]
+            sent_at = clock()
             result = post(config["endpoint"], config["token"], build_payload(chunk))
+            done_at = clock()
             if not result.get("ok"):
                 raise SyncError(f"后端拒绝了请求：{result.get('error')}")
             for k in totals:
                 totals[k] += int(result.get(k, 0) or 0)
-            ids = [p["external_id"] for p in chunk]
             acknowledged.extend(ids)
             known.update(ids)
             sent.extend(chunk)
+            posts.append((set(ids), sent_at, done_at, result.get("timing")))
 
     def check(items):
         """对账。每天的日报第一次看到时只记下时间，过 RECON_WAIT 秒再比：等微信把那天的消息补齐。"""
@@ -502,10 +565,12 @@ def run(
     # 付款先发，再读转账：读聊天库有时要一两秒，不能让付款提醒等它
     deliver(payments)
     transfers = []
+    transfers_done = read_done
     progress = payments  # 出错时已经发出去、可以记进游标的
     try:
         if read_transfers is not None:
             transfers = read_transfers(read_from_t, tz)
+            transfers_done = clock()
             deliver(transfers)
             progress = payments + transfers
         if reconciling:
@@ -524,13 +589,20 @@ def run(
         ]
         if parts:
             line += "（含" + "、".join(parts) + "）"
+        newest = None
         if sent:
             line += f"，提醒 {totals['pushed']} 条"
             # 用户要付完几秒内就收到提醒：记下离最新那笔过了多久（微信的时间只精确到秒）。对账差额不是付款，不算
-            paid = [_stamp(p) for p in sent if p.get("kind") != "recon"]
-            if paid:
-                line += f"，付款后 {_ago(max(0.0, clock() - max(paid)))}"
+            newest = max((p for p in sent if p.get("kind") != "recon"), key=_stamp, default=None)
+            if newest is not None:
+                line += f"，付款后 {_ago(max(0.0, clock() - _stamp(newest)))}"
         log(line)
+        if newest is not None and trigger and "start" in trigger:
+            request = next((x for x in posts if newest["external_id"] in x[0]), None)
+            if request is not None:
+                ready = transfers_done if newest.get("kind") == "transfer" else read_done
+                written = _written_at(newest, trigger.get("mtimes") or {}, config)
+                log(_breakdown(newest, written, trigger["start"], ready, request[1], request[2], request[3]))
     return {
         "found": len(payments) + len(transfers),
         "sent": len(sent),
@@ -556,6 +628,7 @@ def watch(
     retry_max: float = 300.0,
     paths=None,
     max_loops: int | None = None,
+    trigger: dict | None = None,
 ) -> None:
     """常驻：盯着的文件一变就同步一次。
 
@@ -565,6 +638,8 @@ def watch(
     · min_gap   两次同步之间至少隔这么久（库里还有别的消息，变得很勤）
     · heartbeat 文件一直没变也至少每隔这么久同步一次，兜底
     · retry     同步失败后隔多久重试（连续失败就翻倍，最多 retry_max），不用等文件再变或者心跳
+    · trigger   给了就在每次同步前填好（同一个 dict，run_once 自己去读）：文件变了触发的，填 start（开始同步的时间）
+                和 mtimes（各文件 → 修改时间），刚启动、心跳、重试、补跑那几次清空。查「付完多久收到提醒」用。
     run_once 返回真值表示这次没读全（比如读聊天库时撞上微信在写），隔 min_gap 再跑一次。
     2026-12-09 用户要「付完 3 秒内收到提醒」，poll / settle / min_gap 从 2 秒 / 1.5 秒 / 5 秒调到现在这样：
     配合 MainCache / PaymentsCache 每次同步只要零点几秒；读到写了一半的 WAL 会退回只用主库，等文件再变时补上。
@@ -599,9 +674,14 @@ def watch(
         waited = last_run is None or now - last_run >= min_gap
         retry_due = retry_at is not None and now >= retry_at
         if ((changed or again) and waited) or due or retry_due:
-            if changed and last_stamp is not None:
+            by_change = changed and last_stamp is not None
+            if by_change:
                 sleep(settle)
                 current = stamp()
+            if trigger is not None:
+                trigger.clear()
+                if by_change:
+                    trigger.update(start=clock(), mtimes=dict(current))
             again = False
             try:
                 again = bool(run_once())
@@ -662,6 +742,7 @@ def main(argv=None) -> int:
             log("开始盯着微信的库文件，变了就同步。Ctrl+C 退出。")
             cache = MainCache()  # 主库没变就不再整库解密
             payments = PaymentsCache(config, lambda cfg: open_wechat_db(cfg, cache=cache))  # 付款库没变就不再读
+            trigger: dict = {}  # watch 每次同步前填好，run 拿来记分段计时
 
             def run_once():
                 run(
@@ -671,6 +752,7 @@ def main(argv=None) -> int:
                     read_payments=payments.read,
                     read_transfers=transfers.read if transfers else None,
                     reconcile=reconcile,
+                    trigger=trigger,
                 )
                 return transfers is not None and transfers.pending
 
@@ -679,7 +761,7 @@ def main(argv=None) -> int:
                 return own + (transfers.paths() if transfers else [])
 
             try:
-                watch(config, run_once=run_once, log=log, paths=paths)
+                watch(config, run_once=run_once, log=log, paths=paths, trigger=trigger)
             except KeyboardInterrupt:
                 log("已停止。")
             return 0

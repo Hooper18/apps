@@ -2,20 +2,24 @@ import json
 import os
 import sqlite3
 import tempfile
+import types
 import unittest
 from datetime import datetime, timezone, timedelta
 
 import zstandard
 
 from tests import samples
-from tests.test_decrypt import KEY, SALT
+from tests.test_decrypt import KEY, SALT, encrypt_db, encrypt_page, plain_pages, wal_bytes
 from wxpay_sync import store
+from wxpay_sync.decrypt import PAGE_SIZE, RESERVE, decrypt_main
 from wxpay_sync.sync import (
     OVERLAP_SECONDS,
+    MainCache,
     SyncError,
     build_learn_payload,
     build_payload,
     collect_payments,
+    open_wechat_db,
     run,
     watch,
 )
@@ -327,6 +331,140 @@ class RunTest(unittest.TestCase):
             self.go(now=ts(15, 3))
         self.assertIn("token", str(ctx.exception))
 
+    def test_logs_reminders_pushed_and_how_long_after_paying_it_landed(self):
+        # 用户要「付完 3 秒内知道记上了」：日志里记下推了几条提醒、离付款过了几秒，才量得出来
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0)}, f)
+        lines = []
+        self.go(
+            now=ts(15, 3),
+            post=lambda url, token, payload: {"ok": True, "inserted": 2, "duplicates": 0, "pushed": 2},
+            log=lines.append,
+            clock=lambda: ts(15, 1, 57) + 2.4,  # 最新那笔付款后 2.4 秒收到后端回复
+        )
+        self.assertEqual(len(lines), 1)
+        self.assertIn("新入账 2", lines[0])
+        self.assertIn("提醒 2 条", lines[0])
+        self.assertIn("付款后 2.4 秒", lines[0])
+
+    def test_a_late_backfill_says_hours_not_seconds(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0)}, f)
+        lines = []
+        self.go(now=ts(15, 23), log=lines.append, clock=lambda: ts(15, 1, 57) + 21 * 3600)
+        self.assertIn("付款后 21.0 小时", lines[0])
+
+
+class MainCacheTest(unittest.TestCase):
+    """常驻同步时，主库文件没变就不再整库解密（86MB 要 0.5 秒），只叠 WAL。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "biz_message_0.db")
+        self.write(plain_pages(2), ns=1_000_000_000)
+        self.calls = 0
+        self.now = 0.0
+
+    def tearDown(self):
+        for name in os.listdir(self.dir):
+            os.remove(os.path.join(self.dir, name))
+        os.rmdir(self.dir)
+
+    def write(self, pages, ns):
+        with open(self.path, "wb") as f:
+            f.write(encrypt_db(pages))
+        os.utime(self.path, ns=(ns, ns))
+
+    def decrypt(self, raw, key, expected_salt=None):
+        self.calls += 1
+        return decrypt_main(raw, key, expected_salt=expected_salt)
+
+    def cache(self, **kw):
+        kw.setdefault("decrypt", self.decrypt)
+        kw.setdefault("clock", lambda: self.now)
+        return MainCache(**kw)
+
+    def test_reuses_the_plaintext_while_the_main_file_is_unchanged(self):
+        cache = self.cache()
+        first = cache.get(self.path, KEY, SALT)
+        second = cache.get(self.path, KEY, SALT)
+        self.assertIs(first, second)
+        self.assertEqual(self.calls, 1)
+
+    def test_decrypts_again_after_the_main_file_changes(self):
+        cache = self.cache()
+        cache.get(self.path, KEY, SALT)
+        self.write(plain_pages(3), ns=2_000_000_000)  # 微信做了检查点，把 WAL 写回主库
+        plain = cache.get(self.path, KEY, SALT)
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(len(plain), 3 * PAGE_SIZE)
+
+    def test_does_not_keep_a_copy_read_while_the_file_was_changing(self):
+        ticks = iter(range(100))
+
+        def stat(path):
+            return types.SimpleNamespace(st_size=2 * PAGE_SIZE, st_mtime_ns=next(ticks))
+
+        cache = self.cache(stat=stat)
+        cache.get(self.path, KEY, SALT)
+        cache.get(self.path, KEY, SALT)
+        self.assertEqual(self.calls, 2)
+
+    def test_refreshes_after_max_age_even_if_the_file_looks_unchanged(self):
+        cache = self.cache(max_age=600.0)
+        cache.get(self.path, KEY, SALT)
+        self.now = 599.0
+        cache.get(self.path, KEY, SALT)
+        self.assertEqual(self.calls, 1)
+        self.now = 601.0
+        cache.get(self.path, KEY, SALT)
+        self.assertEqual(self.calls, 2)
+
+
+class OpenWechatDbTest(unittest.TestCase):
+    """解密之后那几步：叠 WAL → 自检 → WAL 坏了就退回只用主库。主库明文由假缓存直接给。"""
+
+    class FakeCache:
+        def __init__(self, plain):
+            self.plain = plain
+
+        def get(self, path, key, salt):
+            return self.plain
+
+    def setUp(self):
+        conn = make_conn([(ts(14, 13, 15), samples.EN_CARD_MYR, True)])
+        self.main_plain = conn.serialize()  # 真的 SQLite 库：第 1 页是表结构，第 2 页是这张表
+        conn.close()
+        self.assertEqual(len(self.main_plain) % PAGE_SIZE, 0)
+        self.dir = tempfile.mkdtemp()
+        self.db_path = os.path.join(self.dir, "biz_message_0.db")
+        self.keys_path = os.path.join(self.dir, "all_keys.json")
+        with open(self.keys_path, "w", encoding="utf-8") as f:
+            json.dump({"k": {"enc_key": KEY.hex(), "salt": SALT.hex()}}, f)
+        self.config = {"db_path": self.db_path, "keys_path": self.keys_path, "key_name": "k"}
+
+    def tearDown(self):
+        for name in os.listdir(self.dir):
+            os.remove(os.path.join(self.dir, name))
+        os.rmdir(self.dir)
+
+    def test_reads_messages_from_the_cached_main_file(self):
+        conn = open_wechat_db(self.config, cache=self.FakeCache(self.main_plain))
+        try:
+            self.assertEqual(len(store.read_messages(conn, 0)), 1)
+        finally:
+            conn.close()
+
+    def test_a_wal_that_breaks_the_database_falls_back_to_the_main_file(self):
+        junk = encrypt_page(bytes([7]) * (PAGE_SIZE - RESERVE), 2)
+        with open(self.db_path + "-wal", "wb") as f:
+            f.write(wal_bytes([(2, len(self.main_plain) // PAGE_SIZE, junk, None)]))
+        conn = open_wechat_db(self.config, cache=self.FakeCache(self.main_plain))
+        try:
+            self.assertEqual(len(store.read_messages(conn, 0)), 1)
+        finally:
+            conn.close()
+
 
 class WatchTest(unittest.TestCase):
     """watch() 的时钟、睡眠、文件时间都是注入的，这里用假的一步步推。"""
@@ -337,6 +475,7 @@ class WatchTest(unittest.TestCase):
         self.runs = []
         self.sleeps = []
         self.logs = []
+        self.pending_change = None  # (什么时候, 哪个文件, 新的修改时间)：模拟微信在两次查看之间写入
 
     def clock(self):
         return self.now
@@ -344,6 +483,10 @@ class WatchTest(unittest.TestCase):
     def sleep(self, seconds):
         self.sleeps.append(seconds)
         self.now += seconds
+        if self.pending_change and self.now >= self.pending_change[0]:
+            _, path, value = self.pending_change
+            self.mtimes[path] = value
+            self.pending_change = None
 
     def mtime(self, path):
         if path not in self.mtimes:
@@ -413,6 +556,14 @@ class WatchTest(unittest.TestCase):
         del self.mtimes["db-wal"]
         self.go(3)
         self.assertEqual(len(self.runs), 1)
+
+    def test_default_timing_picks_up_a_new_payment_within_half_a_second(self):
+        # 用户要付完 3 秒内收到提醒；电脑这头（发现文件变了 → 开始读）不能占掉一半以上
+        changed_at = 1030.1  # 上次同步半分钟后，微信写进一笔新付款
+        self.pending_change = (changed_at, "db-wal", 2.0)
+        self.go(400)
+        self.assertEqual(len(self.runs), 2)
+        self.assertLessEqual(self.runs[1] - changed_at, 0.5)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import unittest
 
 from Crypto.Cipher import AES
 
-from wxpay_sync.decrypt import DecryptError, decrypt_db, PAGE_SIZE, RESERVE
+from wxpay_sync.decrypt import DecryptError, apply_wal, decrypt_db, decrypt_main, PAGE_SIZE, RESERVE
 
 KEY = bytes(range(32))
 SALT = b"S" * 16
@@ -103,6 +103,45 @@ class DecryptDbTest(unittest.TestCase):
         enc = encrypt_db(plain_pages(1))
         decrypt_db(enc, KEY, wal=b"")
         decrypt_db(enc, KEY, wal=wal_bytes([]))
+
+
+class SplitDecryptTest(unittest.TestCase):
+    """常驻同步把主库明文缓存起来，每次只叠 WAL：拆开的两步要和一次解完的结果一样。"""
+
+    def test_main_then_wal_equals_decrypting_everything_at_once(self):
+        pages = plain_pages(2)
+        wal = wal_bytes([
+            (2, 0, encrypt_page(bytes([9]) * (PAGE_SIZE - RESERVE), 2), None),
+            (3, 3, encrypt_page(bytes([8]) * (PAGE_SIZE - RESERVE), 3), None),
+            (2, 3, encrypt_page(bytes([6]) * (PAGE_SIZE - RESERVE), 2), None),  # 第二次提交又改了第 2 页
+        ])
+        enc = encrypt_db(pages)
+        main = decrypt_main(enc, KEY)
+        self.assertEqual(main, decrypt_db(enc, KEY)[0])
+        self.assertEqual(apply_wal(main, wal, KEY), decrypt_db(enc, KEY, wal=wal))
+
+    def test_without_committed_frames_the_main_plaintext_is_returned_as_is(self):
+        main = decrypt_main(encrypt_db(plain_pages(2)), KEY)
+        junk = encrypt_page(bytes([7]) * (PAGE_SIZE - RESERVE), 2)
+        for wal in (None, b"", wal_bytes([]), wal_bytes([(2, 0, junk, None)])):
+            plain, stats = apply_wal(main, wal, KEY)
+            self.assertIs(plain, main)  # 不拷贝 86MB
+            self.assertEqual(stats["wal_pages_applied"], 0)
+
+    def test_a_wal_that_shrinks_the_database_drops_the_tail(self):
+        pages = plain_pages(3)
+        main = decrypt_main(encrypt_db(pages), KEY)
+        wal = wal_bytes([(2, 2, encrypt_page(bytes([5]) * (PAGE_SIZE - RESERVE), 2), None)])
+        plain, _ = apply_wal(main, wal, KEY)
+        self.assertEqual(len(plain), 2 * PAGE_SIZE)
+        self.assertEqual(plain[PAGE_SIZE: 2 * PAGE_SIZE - RESERVE], bytes([5]) * (PAGE_SIZE - RESERVE))
+
+    def test_decrypt_main_checks_key_and_salt_like_before(self):
+        enc = encrypt_db(plain_pages(1))
+        with self.assertRaises(DecryptError):
+            decrypt_main(enc, bytes(32))
+        with self.assertRaises(DecryptError):
+            decrypt_main(enc, KEY, expected_salt=b"X" * 16)
 
 
 if __name__ == "__main__":

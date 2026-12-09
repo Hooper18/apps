@@ -34,15 +34,19 @@ def decode_content(value) -> str:
     return data.decode("utf-8", "replace")
 
 
-def open_plain(plain: bytes) -> sqlite3.Connection:
+def open_plain(plain: bytes | bytearray) -> sqlite3.Connection:
     """把明文库字节直接载入内存库，磁盘上不落明文文件。
 
     微信的库是 WAL 模式（文件头第 18、19 字节是 2）。内存库没有 -wal 文件，
     原样载入会报 unable to open database file，所以把这两个字节改回 1（回滚日志模式）。
     WAL 里的内容在解密那一步已经合并进来了。
+
+    传 bytearray 会被就地改这两个字节（省一次 86MB 的拷贝）；传 bytes 不会动它。
     """
     if len(plain) >= 20 and plain[18:20] == b"\x02\x02":
-        plain = plain[:18] + b"\x01\x01" + plain[20:]
+        buf = plain if isinstance(plain, bytearray) else bytearray(plain)
+        buf[18:20] = b"\x01\x01"
+        plain = buf
     conn = sqlite3.connect(":memory:")
     conn.deserialize(plain)
     return conn

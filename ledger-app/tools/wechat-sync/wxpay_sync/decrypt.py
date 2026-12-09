@@ -61,8 +61,8 @@ def _wal_frames(wal: bytes):
         off += step
 
 
-def decrypt_db(raw: bytes, key: bytes, wal: bytes | None = None, expected_salt: bytes | None = None):
-    """返回 (明文库字节, 统计)。wal 给了就把里面已提交的页盖上去。"""
+def decrypt_main(raw: bytes, key: bytes, expected_salt: bytes | None = None) -> bytes:
+    """只解主库文件（不管 WAL），返回明文库字节。"""
     if len(key) != 32:
         raise DecryptError("密钥长度不对，应该是 32 字节。")
     if len(raw) < PAGE_SIZE or len(raw) % PAGE_SIZE != 0:
@@ -70,26 +70,44 @@ def decrypt_db(raw: bytes, key: bytes, wal: bytes | None = None, expected_salt: 
     if expected_salt is not None and raw[:SALT_SIZE] != expected_salt:
         raise DecryptError("库文件的 salt 和保存的不一致：这个库被微信重建过，需要重新取密钥。")
 
-    count = len(raw) // PAGE_SIZE
-    pages = {1: _decrypt_page(raw[:PAGE_SIZE], 1, key)}
-    _check_header(pages[1])
-    for i in range(1, count):
-        pages[i + 1] = _decrypt_page(raw[i * PAGE_SIZE: (i + 1) * PAGE_SIZE], i + 1, key)
+    first = _decrypt_page(raw[:PAGE_SIZE], 1, key)
+    _check_header(first)
+    rest = (_decrypt_page(raw[i: i + PAGE_SIZE], i // PAGE_SIZE + 1, key) for i in range(PAGE_SIZE, len(raw), PAGE_SIZE))
+    return first + b"".join(rest)
 
+
+def apply_wal(main_plain: bytes, wal: bytes | None, key: bytes):
+    """把 WAL 里已提交的页盖到主库明文上，返回 (明文库字节, 统计)。
+
+    只解每一页最后提交的那个版本。WAL 里没有已提交的帧时原样返回 main_plain（不拷贝）；
+    有的话返回一个新的 bytearray（main_plain 本身不动——常驻同步把它缓存着，下次还要用）。
+    """
+    count = len(main_plain) // PAGE_SIZE
+    latest: dict[int, bytes] = {}
     applied = 0
     if wal:
         pending: dict[int, bytes] = {}
         for pgno, db_size, enc in _wal_frames(wal):
             pending[pgno] = enc
             if db_size:  # 提交帧：这一批生效
-                for n, page in pending.items():
-                    pages[n] = _decrypt_page(page, n, key)
+                latest.update(pending)
                 applied += len(pending)
                 pending = {}
                 count = db_size
-        if applied:
-            _check_header(pages[1])
+    if not applied:
+        return main_plain, {"pages": count, "wal_pages_applied": 0}
 
-    blank = b"\x00" * PAGE_SIZE
-    plain = b"".join(pages.get(n, blank) for n in range(1, count + 1))
-    return plain, {"pages": count, "wal_pages_applied": applied}
+    pages = {n: _decrypt_page(enc, n, key) for n, enc in latest.items() if n <= count}
+    if 1 in pages:
+        _check_header(pages[1])
+    out = bytearray(main_plain[: count * PAGE_SIZE])
+    if len(out) < count * PAGE_SIZE:
+        out.extend(b"\x00" * (count * PAGE_SIZE - len(out)))
+    for n, page in pages.items():
+        out[(n - 1) * PAGE_SIZE: n * PAGE_SIZE] = page
+    return out, {"pages": count, "wal_pages_applied": applied}
+
+
+def decrypt_db(raw: bytes, key: bytes, wal: bytes | None = None, expected_salt: bytes | None = None):
+    """返回 (明文库字节, 统计)。wal 给了就把里面已提交的页盖上去。"""
+    return apply_wal(decrypt_main(raw, key, expected_salt=expected_salt), wal, key)

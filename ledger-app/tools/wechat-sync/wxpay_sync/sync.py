@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, tzinfo
 
 from . import store
-from .decrypt import DecryptError, decrypt_db
+from .decrypt import DecryptError, apply_wal, decrypt_main
 from .parse import parse_pay_message
 
 # 每次都把游标之前这么久的付款重发一遍，由后端按交易号去重。
@@ -92,8 +92,42 @@ def http_post(url: str, token: str, payload: dict) -> dict:
         raise SyncError("后端返回的不是 JSON") from e
 
 
-def open_wechat_db(config: dict):
-    """读原库（和 WAL）→ 内存里解密 → 内存 SQLite 连接。"""
+class MainCache:
+    """常驻同步时记住主库文件解出来的明文。
+
+    微信平时只往 -wal 里追加，主库文件要等它做检查点时才改。所以主库的大小和修改时间都没变，
+    就直接用上次解好的明文、只叠 WAL：整库 86MB 解一遍约 0.5 秒，叠 WAL 只要几十毫秒。
+    读的过程中文件变了就不缓存；为防万一，超过 max_age 秒也重新解一次。
+    """
+
+    def __init__(self, decrypt=decrypt_main, stat=os.stat, clock=time.monotonic, max_age: float = 600.0):
+        self._decrypt = decrypt
+        self._stat = stat
+        self._clock = clock
+        self._max_age = max_age
+        self._sig = None
+        self._plain = None
+        self._at = 0.0
+
+    def get(self, path: str, key: bytes, salt: bytes | None) -> bytes:
+        def sig():
+            st = self._stat(path)
+            return (st.st_size, st.st_mtime_ns)
+
+        before = sig()
+        if self._plain is not None and before == self._sig and self._clock() - self._at < self._max_age:
+            return self._plain
+        with open(path, "rb") as f:
+            raw = f.read()
+        plain = self._decrypt(raw, key, expected_salt=salt)
+        if sig() == before:
+            self._sig, self._plain, self._at = before, plain, self._clock()
+        else:
+            self._sig = self._plain = None  # 读的时候微信正在改主库：这次照用，但不留着
+        return plain
+
+
+def _load_key(config: dict) -> tuple[bytes, bytes | None]:
     try:
         with open(config["keys_path"], encoding="utf-8") as f:
             entry = json.load(f)[config["key_name"]]
@@ -101,30 +135,43 @@ def open_wechat_db(config: dict):
         salt = bytes.fromhex(entry["salt"]) if entry.get("salt") else None
     except (OSError, KeyError, ValueError) as e:
         raise SyncError(f"读不到密钥（{config['keys_path']} 里的 {config['key_name']}）：{e}") from e
+    return key, salt
+
+
+def open_wechat_db(config: dict, cache: MainCache | None = None):
+    """读原库（和 WAL）→ 内存里解密 → 内存 SQLite 连接。
+
+    cache 给了就复用上次解好的主库明文（常驻模式用）；不给就每次整库解。
+    """
+    key, salt = _load_key(config)
+    cache = cache or MainCache()
     try:
-        with open(config["db_path"], "rb") as f:
-            raw = f.read()
+        main_plain = cache.get(config["db_path"], key, salt)
     except OSError as e:
         raise SyncError(f"读不到微信库文件 {config['db_path']}：{e}") from e
+    except DecryptError as e:
+        raise SyncError(f"解密失败：{e}") from e
     wal = None
     try:
         with open(config["db_path"] + "-wal", "rb") as f:
             wal = f.read()
     except OSError:
         pass  # 没有 WAL 很正常
+    conn = None
     try:
-        plain, _stats = decrypt_db(raw, key, wal=wal, expected_salt=salt)
+        plain, _stats = apply_wal(main_plain, wal, key)
         conn = store.open_plain(plain)
         if conn.execute("pragma quick_check").fetchone()[0] != "ok":
             raise DecryptError("带上 WAL 后库不一致")
         return conn
     except Exception as first:
-        # WAL 正在被微信写入时可能读到半截，退一步只用主库文件。
+        # WAL 正在被微信写入时可能读到半截，退一步只用主库文件。文件写完修改时间会再变，到时再读一次。
+        if conn is not None:
+            conn.close()
         if wal is None:
             raise SyncError(f"解密失败：{first}") from first
         try:
-            plain, _stats = decrypt_db(raw, key, wal=None, expected_salt=salt)
-            return store.open_plain(plain)
+            return store.open_plain(main_plain)
         except Exception as second:
             raise SyncError(f"解密失败：{second}") from second
 
@@ -165,6 +212,14 @@ def _describe(p: dict) -> str:
     return f"  {p['occurred_at'][:16].replace('T', ' ')}  ¥{p['amount']}{note}  {p['merchant'] or '（无商户名）'}"
 
 
+def _ago(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f} 秒"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} 分钟"
+    return f"{seconds / 3600:.1f} 小时"
+
+
 def run(
     config: dict,
     *,
@@ -177,6 +232,7 @@ def run(
     tz: tzinfo | None = None,
     log=print,
     quiet_when_idle: bool = False,
+    clock=time.time,
 ) -> dict:
     needed = REQUIRED if dry_run else REQUIRED + REQUIRED_TO_SEND
     missing = [k for k in needed if not config.get(k)]
@@ -226,7 +282,7 @@ def run(
     known = set(acknowledged)
     fresh = [p for p in payments if p["external_id"] not in known]
 
-    inserted = duplicates = 0
+    inserted = duplicates = pushed = 0
     for i in range(0, len(fresh), CHUNK):
         chunk = fresh[i:i + CHUNK]
         result = post(config["endpoint"], config["token"], build_payload(chunk))
@@ -234,6 +290,7 @@ def run(
             raise SyncError(f"后端拒绝了请求：{result.get('error')}")
         inserted += int(result.get("inserted", 0))
         duplicates += int(result.get("duplicates", 0))
+        pushed += int(result.get("pushed", 0) or 0)
         acknowledged.extend(p["external_id"] for p in chunk)
 
     newest = max(
@@ -244,8 +301,13 @@ def run(
         new_state["sent"] = acknowledged[-SENT_KEEP:]
     _save_state(state_path, new_state)
     if fresh or not quiet_when_idle:
-        log(f"发送 {len(fresh)} 笔：新入账 {inserted}，已存在 {duplicates}")
-    return {"found": len(payments), "sent": len(fresh), "inserted": inserted, "duplicates": duplicates}
+        line = f"发送 {len(fresh)} 笔：新入账 {inserted}，已存在 {duplicates}"
+        if fresh:
+            # 用户要付完几秒内就收到提醒：记下推了几条、离最新那笔付款过了多久（微信的付款时间只精确到秒）
+            latest = max(datetime.fromisoformat(p["occurred_at"]).timestamp() for p in fresh)
+            line += f"，提醒 {pushed} 条，付款后 {_ago(max(0.0, clock() - latest))}"
+        log(line)
+    return {"found": len(payments), "sent": len(fresh), "inserted": inserted, "duplicates": duplicates, "pushed": pushed}
 
 
 def watch(
@@ -256,18 +318,20 @@ def watch(
     sleep=time.sleep,
     clock=time.time,
     log=print,
-    poll: float = 2.0,
-    settle: float = 1.5,
-    min_gap: float = 5.0,
+    poll: float = 0.25,
+    settle: float = 0.15,
+    min_gap: float = 1.0,
     heartbeat: float = 600.0,
     max_loops: int | None = None,
 ) -> None:
     """常驻：微信的库文件（或它的 WAL）一变就同步一次。
 
-    · poll      每隔多久看一眼文件修改时间
+    · poll      每隔多久看一眼文件修改时间（只是读两个文件的修改时间，很便宜）
     · settle    发现变化后等一小会儿再读，让微信把这一批写完
     · min_gap   两次同步之间至少隔这么久（这个库里还有别的服务号消息，变得很勤）
     · heartbeat 文件一直没变也至少每隔这么久同步一次，兜底
+    2026-12-09 用户要「付完 3 秒内收到提醒」，从 2 秒 / 1.5 秒 / 5 秒调到现在这样：
+    配合 MainCache 每次同步只要零点几秒；读到写了一半的 WAL 会退回只用主库，等文件再变时补上。
     同步出错只记日志，不退出。
     """
     paths = [config["db_path"], config["db_path"] + "-wal"]
@@ -343,8 +407,13 @@ def main(argv=None) -> int:
             if args.dry_run or args.learn or since is not None:
                 raise SyncError("--watch 不能和 --dry-run / --learn / --since 一起用")
             log("开始盯着微信的库文件，变了就同步。Ctrl+C 退出。")
+            cache = MainCache()  # 主库没变就不再整库解密
+
+            def run_once():
+                run(config, log=log, quiet_when_idle=True, open_db=lambda cfg: open_wechat_db(cfg, cache=cache))
+
             try:
-                watch(config, run_once=lambda: run(config, log=log, quiet_when_idle=True), log=log)
+                watch(config, run_once=run_once, log=log)
             except KeyboardInterrupt:
                 log("已停止。")
             return 0

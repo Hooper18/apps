@@ -113,6 +113,31 @@ describe('parseNotice', () => {
     expect(parseNotice('')).toBeNull()
     expect(parseNotice(undefined)).toBeNull()
   })
+
+  it('reads an Alipay 交易提醒, filing it under 支付宝 when no merchant is named', () => {
+    // 写法来自开源记账 App「叮账」v0.5.39 的说明（2026-11-22 一条真实的支付宝「交易提醒」）和另一个开源记账 App 的测试样例；金额是假的
+    expect(parseNotice('你有一笔12.00元的支出')).toEqual({ amount: 12, currency: 'CNY', merchant: '支付宝' })
+    expect(parseNotice('你有一笔 36.80 元的支出')).toEqual({ amount: 36.8, currency: 'CNY', merchant: '支付宝' })
+    expect(parseNotice('你有一笔12元的支出')).toEqual({ amount: 12, currency: 'CNY', merchant: '支付宝' })
+    expect(parseNotice('你有一笔1,234.50元的支出，点击查看详情')).toEqual({ amount: 1234.5, currency: 'CNY', merchant: '支付宝' })
+  })
+
+  it('takes the merchant after 来自 in an Alipay notice', () => {
+    // 打车、外卖这类第三方下单的写法（叮账代码注释里的样子）；商户名是假的
+    expect(parseNotice('你有一笔12.00元的支出，来自示例打车')).toEqual({ amount: 12, currency: 'CNY', merchant: '示例打车' })
+    expect(parseNotice('交易提醒\n你有一笔 25.50 元的支出，来自示例外卖。')).toEqual({ amount: 25.5, currency: 'CNY', merchant: '示例外卖' })
+    expect(parseNotice('你有一笔9.90元的支出，来自示例商城的订单')).toEqual({ amount: 9.9, currency: 'CNY', merchant: '示例商城' })
+  })
+
+  it('ignores Alipay notices that are not money going out', () => {
+    expect(parseNotice('你有一笔12.00元的收入')).toBeNull()
+    expect(parseNotice('支付宝会员：你有 419 积分待领取')).toBeNull()
+    expect(parseNotice('你有一笔新的交易')).toBeNull()
+    expect(parseNotice('省钱金额已达648.13元')).toBeNull()
+    expect(parseNotice('你有一笔0.00元的支出')).toBeNull()
+    // 外币的写法没见过：认不准就不记，不能把美元当人民币记
+    expect(parseNotice('你有一笔12.00美元的支出')).toBeNull()
+  })
 })
 
 describe('merchantKey', () => {
@@ -208,6 +233,16 @@ describe('pickCategory', () => {
         via: 'fallback',
       })
     }
+  })
+
+  it('ignores a remembered category for 支付宝 (Alipay notices mostly name no merchant)', () => {
+    // 一笔支付宝付款归「三餐」不代表下一笔也是
+    const remembered = new Map([['支付宝', 'c-food']])
+    expect(pickCategory({ type: 'expense', merchant: '支付宝', hint: '' }, cats, remembered)).toEqual({
+      category_id: 'c-other',
+      needs_review: true,
+      via: 'fallback',
+    })
   })
 })
 
@@ -340,6 +375,11 @@ describe('normalizeRequest', () => {
   it('prefers explicit fields over the notification text', () => {
     const r = normalizeRequest({ source: 'tng', text: '您已支付了RM12.30给Demo Mall。', amount: 'RM 12.00', merchant: 'Other' }, now)
     expect(r.ok && r.items[0]).toMatchObject({ amount: 12, currency: 'MYR', merchant: 'Other' })
+  })
+
+  it('reads a forwarded Alipay notice as a CNY expense', () => {
+    const r = normalizeRequest({ source: 'alipay', text: '你有一笔12.00元的支出' }, now)
+    expect(r.ok && r.items[0]).toMatchObject({ ok: true, amount: 12, currency: 'CNY', merchant: '支付宝', type: 'expense' })
   })
 
   it('refuses a forwarded notification that is not a payment', () => {

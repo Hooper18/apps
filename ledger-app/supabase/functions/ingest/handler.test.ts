@@ -214,6 +214,22 @@ describe('ingest', () => {
     expect((res.body as { message: string }).message).toBe('已记 日用品 MYR 12.50 Shell')
   })
 
+  it('books an Alipay notice under 支付宝 and still asks for review even if 支付宝 has a remembered category', async () => {
+    db.rules = [{ merchant_key: '支付宝', category_id: 'c-food' }]
+    const res = await handleIngest(req({ source: 'alipay', text: '你有一笔12.00元的支出' }), db, NOW)
+    expect(res.body).toMatchObject({ inserted: 1 })
+    expect(db.rows[0]).toMatchObject({
+      amount: 12,
+      currency: 'CNY',
+      exchange_rate: null,
+      merchant: '支付宝',
+      description: '支付宝',
+      source: 'alipay',
+      category_id: 'c-other',
+      needs_review: true,
+    })
+  })
+
   it('summarises a batch', async () => {
     const res = await handleIngest(req({ source: 'wechat', items: [wechatItem, { ...wechatItem, external_id: 'tx-2' }] }), db, NOW)
     expect((res.body as { message: string }).message).toBe('新入账 2 笔')

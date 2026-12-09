@@ -47,6 +47,12 @@ describe('rememberMerchant', () => {
     expect(sync).not.toHaveBeenCalled()
   })
 
+  it('「支付宝」也不记：支付宝通知里多半没有商户名，一笔归哪类不代表下一笔也是', () => {
+    expect(rememberMerchant('user-1', '支付宝', 'cat-food')).toBe(false)
+    expect(outbox.list()).toHaveLength(0)
+    expect(sync).not.toHaveBeenCalled()
+  })
+
   it('笼统名单和后端那份一模一样（两边各存一份，改一边忘了另一边就会对不上）', () => {
     expect([...GENERIC_MERCHANTS].sort()).toEqual([...BACKEND_GENERIC_MERCHANTS].sort())
   })

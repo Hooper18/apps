@@ -87,6 +87,14 @@ const NOTICE_PATTERNS: RegExp[] = [
   /You(?:'ve| have)? (?:paid|successfully transferred)\s*([A-Za-z$¥￥]{1,4})\s*([\d,]+(?:\.\d+)?)\s*to\s*(.+?)\s*\.?\s*$/im,
 ]
 
+// 支付宝「交易提醒」（2026-12-10 从开源记账 App「叮账」的说明和代码里查到的写法，还没见过用户自己的样本）：
+//   你有一笔12.00元的支出
+//   打车、外卖这类第三方下单后面跟商户：你有一笔12.00元的支出，来自高德打车
+// 金额是人民币。数字要紧挨着「元」：「美元」「港元」这种外币写法没见过，认不准就不记。
+// 「收入」、积分、营销推送都不匹配。没写商户的记成「支付宝」（笼统名字，见 GENERIC_MERCHANTS）。
+const ALIPAY_EXPENSE = /你有一笔\s*([\d,]+(?:\.\d+)?)\s*元的支出(?:[，,]\s*来自\s*(.+?)\s*(?:的|[，,。.]|$))?/m
+const ALIPAY_MERCHANT = '支付宝'
+
 /** 从转发过来的付款通知文字里取金额、币种、商户。不是付款通知返回 null。 */
 export function parseNotice(text: unknown): { amount: number; currency: string; merchant: string } | null {
   if (typeof text !== 'string' || !text.trim()) return null
@@ -96,6 +104,13 @@ export function parseNotice(text: unknown): { amount: number; currency: string; 
     const parsed = parseAmount(`${m[1]} ${m[2]}`)
     if (!parsed || !parsed.currency) return null
     return { amount: parsed.amount, currency: parsed.currency, merchant: m[3].trim().slice(0, MAX_TEXT) }
+  }
+  const alipay = text.match(ALIPAY_EXPENSE)
+  if (alipay) {
+    const parsed = parseAmount(alipay[1])
+    if (!parsed) return null
+    const merchant = (alipay[2] ?? '').trim().slice(0, MAX_TEXT)
+    return { amount: parsed.amount, currency: 'CNY', merchant: merchant || ALIPAY_MERCHANT }
   }
   return null
 }
@@ -109,9 +124,10 @@ export function merchantKey(name: unknown): string {
 /**
  * 太笼统、不能当「这家商户归哪类」用的名字（已经是 merchantKey 归一过的样子）。
  * 电脑同步记的微信转账、退还和对账差额都叫这几个名字：一笔转账归「房租」不代表下一笔也是。
+ * 「支付宝」是支付宝通知里没写商户时的名字（见 parseNotice），同理。
  * 这些名字既不按记忆选类目（照样标待分类），也不学。客户端 src/lib/merchantRules.ts 有同一份名单。
  */
-export const GENERIC_MERCHANTS: ReadonlySet<string> = new Set(['微信转账', '微信转账退还', '微信对账差额'])
+export const GENERIC_MERCHANTS: ReadonlySet<string> = new Set(['微信转账', '微信转账退还', '微信对账差额', '支付宝'])
 
 function localDate(d: Date, tzOffsetMinutes: number): string {
   return new Date(d.getTime() + tzOffsetMinutes * 60_000).toISOString().slice(0, 10)

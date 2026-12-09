@@ -188,7 +188,7 @@ React + Supabase 的多币种在线记账 PWA。前身：仓库根目录 `financ
 - 选类目的顺序：商户记忆 → 请求里带的类目名 → 「其它」并标 `needs_review`。
 - 去重靠 `(user_id, source, external_id)`：先查后插，唯一索引兜底（它是部分索引，PostgREST 的 upsert 用不了）。
 - **`merchantKey` 有两份**：`supabase/functions/ingest/logic.ts` 和 `src/lib/merchantRules.ts`，必须保持一致（去首尾空格、合并空白、转大写），否则客户端记了后端查不到。`sha256Hex` / `hashToken` 同理。
-- **笼统商户名单 `GENERIC_MERCHANTS` 也有两份**（同上两个文件，2026-12-09 加）：「微信转账」「微信转账退还」「微信对账差额」这种名字客户端不记、后端不按记忆选类目也不学，照样标待分类。`merchantRules.test.ts` 有一条测试比对两份是否一样。
+- **笼统商户名单 `GENERIC_MERCHANTS` 也有两份**（同上两个文件，2026-12-09 加，12-10 加了「支付宝」）：「微信转账」「微信转账退还」「微信对账差额」「支付宝」这种名字客户端不记、后端不按记忆选类目也不学，照样标待分类。`merchantRules.test.ts` 有一条测试比对两份是否一样。
 
 ### 客户端
 - `components/AutoTag.tsx`：流水行类目名旁的「自动」/「待分类」标记，首页和日历都用。新列表要显示自动流水照这个接。
@@ -242,7 +242,7 @@ React + Supabase 的多币种在线记账 PWA。前身：仓库根目录 `financ
 恩格尔系数的"食品"按 `FOOD_CATEGORY_NAMES` set（中英对照，含 `三餐 / 零食 / 水果 / Meals / Snacks / Fruits`）匹配类目名聚合；ⓘ 展开会列出这些类目让用户知道分组规则。
 
 ## 测试基建（`vitest` + `@testing-library/react` + Playwright）
-- **单元 / 组件**：`vitest run`（2026-12-09 共 41 文件 / 425 用例），覆盖 lib 全部纯逻辑、所有 hooks、各 contexts、关键组件（AddTransaction / TransactionSheet / ToastHost / OfflineBanner / PasswordInput）。
+- **单元 / 组件**：`vitest run`（2026-12-10 共 41 文件 / 438 用例），覆盖 lib 全部纯逻辑、所有 hooks、各 contexts、关键组件（AddTransaction / TransactionSheet / ToastHost / OfflineBanner / PasswordInput）。
   - `vitest.config.ts` 独立于 `vite.config.ts`，避开 PWA 插件在 jsdom 里的副作用。`tsconfig.test.json` 给编辑器；构建 `tsconfig.app.json` 排除 test 文件。
   - `.env.test` 提供 stub Supabase URL（mock 不命中真实服务）。
   - 跨用例 `navigator.onLine` 用 `Object.defineProperty` 直接覆盖，避免 `vi.spyOn` 的 getter mockRestore 在 jsdom 里清不回 prototype（spyOn restore 后会返回 undefined）。

@@ -449,6 +449,77 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.opened, [])
 
 
+    def recon_state(self, **extra):
+        # 起点都在 12 号中午：13 号整天都在转账开始记之后，14 号 09:00 那条日报（说的是 13 号）可以对账
+        state = {"start": ts(12, 0), "cursor": ts(12, 0), "transfer_start": ts(12, 0)}
+        state.update(extra)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+
+    def test_a_short_day_is_topped_up_with_a_difference_waiting_for_review(self):
+        self.recon_state()
+        transfers = lambda since, tz: [self.transfer("T1", ts(13, 20), amount="50.00")]  # noqa: E731
+        lines = []
+        self.go(now=ts(15, 3), reconcile=True, read_transfers=transfers, log=lines.append)
+        # 第一次看到日报先不对：转账在别的聊天里，电脑刚开机补消息时可能还没到齐
+        self.assertFalse(any("wxrecon-" in i["external_id"] for post in self.posts for i in post[2]["items"]))
+        self.assertEqual(self.state()["recon"]["seen"], {"2026-11-13": ts(15, 3)})
+        posted = len(self.posts)
+
+        lines.clear()
+        self.go(now=ts(15, 3) + 600, reconcile=True, read_transfers=transfers, log=lines.append)
+        self.assertEqual(len(self.posts), posted + 1)
+        (diff,) = self.posts[-1][2]["items"]
+        self.assertEqual(
+            (diff["external_id"], diff["type"], diff["amount"], diff["merchant"], diff["date"]),
+            ("wxrecon-2026-11-13", "expense", "22.69", "微信对账差额", "2026-11-13"),
+        )
+        self.assertIn("自动记了 ¥50.00（1 笔）", diff["note"])
+        self.assertTrue(any("对账 2026-11-13" in line and "差额 ¥22.69" in line for line in lines), lines)
+        self.assertFalse(any("付款后" in line for line in lines))  # 差额不是一笔付款，不算延迟
+        self.assertEqual(self.state()["recon"]["done"], ["2026-11-13"])
+        self.assertEqual(self.state()["recon"]["seen"], {})
+
+        self.go(now=ts(15, 3) + 1200, reconcile=True, read_transfers=transfers)
+        self.assertEqual(len(self.posts), posted + 1)  # 对过的日子不再对
+
+    def test_a_day_that_adds_up_is_just_noted(self):
+        self.recon_state(recon={"seen": {"2026-11-13": ts(15, 3) - 600}, "done": []})
+        lines = []
+        self.go(now=ts(15, 3), reconcile=True, log=lines.append,
+                read_transfers=lambda since, tz: [self.transfer("T1", ts(13, 20), amount="72.69")])
+        self.assertFalse(any("wxrecon-" in i["external_id"] for post in self.posts for i in post[2]["items"]))
+        self.assertTrue(any("对账 2026-11-13" in line and "一致" in line for line in lines), lines)
+        self.assertEqual(self.state()["recon"]["done"], ["2026-11-13"])
+
+    def test_recording_more_than_the_report_is_only_logged(self):
+        self.recon_state(recon={"seen": {"2026-11-13": ts(15, 3) - 600}, "done": []})
+        lines = []
+        self.go(now=ts(15, 3), reconcile=True, log=lines.append,
+                read_transfers=lambda since, tz: [self.transfer("T1", ts(13, 20), amount="80.00")])
+        self.assertFalse(any("wxrecon-" in i["external_id"] for post in self.posts for i in post[2]["items"]))
+        self.assertTrue(any("对账 2026-11-13" in line and "多" in line for line in lines), lines)
+
+    def test_days_before_transfers_were_recorded_are_not_reconciled(self):
+        # 那时候转账还没自动记，对了会把用户自己补记过的转账再记一遍
+        self.recon_state(transfer_start=ts(13, 8))
+        self.go(now=ts(15, 3) + 600, reconcile=True, read_transfers=lambda since, tz: [])
+        self.assertNotIn("recon", self.state())
+
+    def test_reconciliation_is_off_unless_asked_for(self):
+        self.recon_state(recon={"seen": {"2026-11-13": ts(15, 3) - 600}, "done": []})
+        self.go(now=ts(15, 3), read_transfers=lambda since, tz: [])
+        self.assertFalse(any("wxrecon-" in i["external_id"] for post in self.posts for i in post[2]["items"]))
+
+    def test_dry_run_shows_the_comparison_without_sending(self):
+        self.recon_state()
+        lines = []
+        self.go(now=ts(15, 3), dry_run=True, reconcile=True, log=lines.append,
+                read_transfers=lambda since, tz: [self.transfer("T1", ts(13, 20), amount="50.00")])
+        self.assertEqual(self.posts, [])
+        self.assertTrue(any("对账 2026-11-13" in line and "差额 ¥22.69" in line for line in lines), lines)
+        self.assertNotIn("recon", self.state())
+
 class MainCacheTest(unittest.TestCase):
     """常驻同步时，主库文件没变就不再整库解密（86MB 要 0.5 秒），只叠 WAL。"""
 

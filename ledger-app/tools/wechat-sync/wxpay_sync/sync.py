@@ -9,6 +9,8 @@
 
 付款来自「微信支付」服务号的消息（biz_message_0.db）；转账来自聊天库（message_N.db，见 transfers.py）。
 config.json 里写 "transfers": false 就只同步付款。
+每天中午「微信支付」发来「昨日记账日报」，拿它和自动记上的付款、转账对一下，少了的记一笔
+「微信对账差额」（待确认），见 recon.py。config.json 里写 "reconcile": false 就不对账；不记转账时也不对账。
 
 只读：原库文件只读取、不修改；解密在内存里完成，磁盘上不落明文。
 """
@@ -20,11 +22,12 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 
 from . import store
 from .decrypt import DecryptError, apply_wal, decrypt_main
-from .parse import parse_pay_message
+from .parse import parse_daily_report, parse_pay_message
+from .recon import day_start, describe as describe_recon, recon_item, reconcile_day
 from .transfers import TransferWatch
 
 # 每次都把游标之前这么久的付款重发一遍，由后端按交易号去重。
@@ -33,6 +36,11 @@ OVERLAP_SECONDS = 7 * 24 * 3600
 CHUNK = 50
 # 已经被后端确认过（新入账或已存在）的交易号记在 state.json 里，下次不再重发。只留最近这么多个。
 SENT_KEEP = 1000
+# 第一次看到某天的「昨日记账日报」后，等这么久（秒）再对账：电脑刚开机时微信在补消息，
+# 日报可能比那天的付款、转账先到本地库。
+RECON_WAIT = 600
+# state.json 里的对账记录只留最近这么多天：日报只在重发窗口（7 天）里读得到，再早的用不上。
+RECON_KEEP_DAYS = 40
 REQUIRED = ("db_path", "keys_path", "key_name")
 REQUIRED_TO_SEND = ("endpoint", "token")
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +57,34 @@ def collect_payments(messages, tz: tzinfo | None = None) -> list[dict]:
         if p:
             out.append(p)
     return out
+
+
+def _local(create_time: int, tz: tzinfo | None) -> datetime:
+    return datetime.fromtimestamp(create_time, tz) if tz else datetime.fromtimestamp(create_time).astimezone()
+
+
+def collect_reports(messages, tz: tzinfo | None = None) -> list[dict]:
+    """「昨日记账日报」→ 对账用的条目：kind 是 report，时间是收到日报的时间。不入账。"""
+    out = []
+    for create_time, xml in messages:
+        r = parse_daily_report(xml, create_time, tz=tz)
+        if r:
+            out.append({**r, "kind": "report", "occurred_at": _local(create_time, tz).isoformat(timespec="seconds")})
+    return out
+
+
+def _reports_to_check(found: list[dict], read_from: int, read_from_t: int, tz: tzinfo | None) -> list[dict]:
+    """读到的日报里能拿来对账的，按日期排，每天只留最后一条。
+
+    日报说的那一天要整天都在这次读的范围里（付款和转账都是），不然少读的那几笔会被当成漏记。
+    转账开始记之前的日子也就这样排除了：那时的转账没自动记，对了会把用户自己补记过的再记一遍。
+    """
+    floor = max(read_from, read_from_t)
+    latest = {}
+    for r in found:
+        if r.get("kind") == "report" and day_start(r["date"], tz) > floor:
+            latest[r["date"]] = r
+    return [latest[d] for d in sorted(latest)]
 
 
 def build_payload(payments: list[dict], source: str = "wechat") -> dict:
@@ -196,11 +232,15 @@ def open_wechat_db(config: dict, cache: MainCache | None = None):
 
 
 def _read_payments(open_db, config: dict, since_ts: int, tz: tzinfo | None) -> list[dict]:
-    """打开库 → 读出付款 → 关库。连接一定要关：整个明文库都在内存里，常驻模式下不关会越攒越多。"""
+    """打开库 → 读出付款和「昨日记账日报」（kind 为 report，对账用）→ 关库。
+
+    连接一定要关：整个明文库都在内存里，常驻模式下不关会越攒越多。
+    """
     try:
         conn = open_db(config)
         try:
-            return collect_payments(store.read_messages(conn, since_ts), tz=tz)
+            rows = store.read_messages(conn, since_ts)
+            return collect_payments(rows, tz=tz) + collect_reports(rows, tz=tz)
         finally:
             conn.close()
     except (store.StoreError, DecryptError) as e:
@@ -273,6 +313,12 @@ def _load_state(path: str):
             state["transfer_start"] = int(s["transfer_start"])
         if isinstance(s.get("sent"), list):
             state["sent"] = [str(x) for x in s["sent"]]
+        recon = s.get("recon")
+        if isinstance(recon, dict):
+            seen = recon.get("seen") if isinstance(recon.get("seen"), dict) else {}
+            done = recon.get("done") if isinstance(recon.get("done"), list) else []
+            if seen or done:
+                state["recon"] = {"seen": {str(d): int(t) for d, t in seen.items()}, "done": [str(d) for d in done]}
         return state
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -317,6 +363,7 @@ def run(
     dry_run: bool = False,
     since: int | None = None,
     learn: bool = False,
+    reconcile: bool = False,
     tz: tzinfo | None = None,
     log=print,
     quiet_when_idle: bool = False,
@@ -324,8 +371,10 @@ def run(
 ) -> dict:
     """同步一次。
 
-    read_payments / read_transfers 都是「(起点时间戳, 时区) → 记账条目列表」的函数：
+    read_payments / read_transfers 都是「(起点时间戳, 时区) → 条目列表」的函数：
     不给 read_payments 就用 open_db 现打开付款库读；不给 read_transfers 就不管转账。
+    read_payments 读出的条目里 kind 为 report 的是「昨日记账日报」，不入账；reconcile 为真时拿它对账
+    （要同时读转账才对：日报的支出里有转账）。
     """
     _check_config(config, dry_run)
     now = int(time.time()) if now is None else now
@@ -333,7 +382,7 @@ def run(
     state = _load_state(state_path)
 
     if learn:
-        payments = _read_payments(open_db, config, 0, tz)
+        payments = [p for p in _read_payments(open_db, config, 0, tz) if p.get("kind") != "report"]
         payload = build_learn_payload(payments)
         log(f"历史付款 {len(payments)} 笔，其中带商户名的 {len(payload['items'])} 笔")
         if dry_run:
@@ -377,7 +426,10 @@ def run(
         def read_payments(since_ts, zone):
             return _read_payments(open_db, config, since_ts, zone)
 
-    payments = read_payments(read_from, tz)
+    found = read_payments(read_from, tz)
+    payments = [p for p in found if p.get("kind") != "report"]
+    reconciling = reconcile and read_transfers is not None
+    reports = _reports_to_check(found, read_from, read_from_t, tz) if reconciling else []
 
     if dry_run:
         transfers = read_transfers(read_from_t, tz) if read_transfers is not None else []
@@ -385,6 +437,8 @@ def run(
         log(f"找到 {what}（演练，不发送）：")
         for p in payments + transfers:
             log(_describe(p))
+        for r in reports:  # 演练不等、不管对没对过：有日报就比给人看
+            log(describe_recon(reconcile_day(r, payments + transfers), dry_run=True))
         return {"found": len(payments) + len(transfers), "sent": 0, "inserted": 0, "duplicates": 0}
 
     # 重发窗口里的大多上次已经发过、后端也确认过了：跳过，只发没见过的
@@ -392,6 +446,9 @@ def run(
     known = set(acknowledged)
     totals = {"inserted": 0, "duplicates": 0, "pushed": 0}
     sent: list[dict] = []
+    recon = state.get("recon") if state else None
+    seen = dict(recon["seen"]) if recon else {}  # 日报说的那天 → 第一次看到这份日报的时间
+    done = list(recon["done"]) if recon else []  # 对过的日子
 
     def deliver(items):
         fresh = [p for p in items if p["external_id"] not in known]
@@ -407,6 +464,21 @@ def run(
             known.update(ids)
             sent.extend(chunk)
 
+    def check(items):
+        """对账。每天的日报第一次看到时只记下时间，过 RECON_WAIT 秒再比：等微信把那天的消息补齐。"""
+        for r in reports:
+            day = r["date"]
+            if day in done:
+                continue
+            if now - seen.setdefault(day, now) < RECON_WAIT:
+                continue
+            result = reconcile_day(r, items)
+            log(describe_recon(result))
+            if result["diff_cents"] > 0:
+                deliver([recon_item(result, tz)])
+            done.append(day)
+            del seen[day]
+
     def save(items):
         new_state = {
             "start": min(start, state["start"]) if state else start,
@@ -418,6 +490,11 @@ def run(
             new_state["transfer_start"] = state["transfer_start"]  # 这次没管转账：原样留着
         if acknowledged:
             new_state["sent"] = acknowledged[-SENT_KEEP:]
+        oldest = (_local(now, tz).date() - timedelta(days=RECON_KEEP_DAYS)).isoformat()
+        kept_seen = {d: t for d, t in sorted(seen.items()) if d >= oldest}
+        kept_done = sorted({d for d in done if d >= oldest})
+        if kept_seen or kept_done:
+            new_state["recon"] = {"seen": kept_seen, "done": kept_done}
         # 常驻时聊天库每来一条消息都会触发一次同步：没有变化就不重写 state.json
         if new_state != state:
             _save_state(state_path, new_state)
@@ -425,24 +502,34 @@ def run(
     # 付款先发，再读转账：读聊天库有时要一两秒，不能让付款提醒等它
     deliver(payments)
     transfers = []
+    progress = payments  # 出错时已经发出去、可以记进游标的
     try:
         if read_transfers is not None:
             transfers = read_transfers(read_from_t, tz)
             deliver(transfers)
+            progress = payments + transfers
+        if reconciling:
+            check(progress)
     except Exception:
-        save(payments)  # 付款已经发出去了，记下来；转账下次再发
+        save(progress)  # 发出去的记下来；没发出去的转账、没记上的对账差额下次再来
         raise
-    save(payments + transfers)
+    save(progress)
 
     if sent or not quiet_when_idle:
         line = f"发送 {len(sent)} 笔：新入账 {totals['inserted']}，已存在 {totals['duplicates']}"
-        n_transfers = sum(1 for p in sent if p.get("kind") == "transfer")
-        if n_transfers:
-            line += f"（含转账 {n_transfers} 笔）"
+        parts = [
+            f"{label} {n} 笔"
+            for label, kind in (("转账", "transfer"), ("对账差额", "recon"))
+            if (n := sum(1 for p in sent if p.get("kind") == kind))
+        ]
+        if parts:
+            line += "（含" + "、".join(parts) + "）"
         if sent:
-            # 用户要付完几秒内就收到提醒：记下推了几条、离最新那笔过了多久（微信的时间只精确到秒）
-            latest = max(_stamp(p) for p in sent)
-            line += f"，提醒 {totals['pushed']} 条，付款后 {_ago(max(0.0, clock() - latest))}"
+            line += f"，提醒 {totals['pushed']} 条"
+            # 用户要付完几秒内就收到提醒：记下离最新那笔过了多久（微信的时间只精确到秒）。对账差额不是付款，不算
+            paid = [_stamp(p) for p in sent if p.get("kind") != "recon"]
+            if paid:
+                line += f"，付款后 {_ago(max(0.0, clock() - max(paid)))}"
         log(line)
     return {
         "found": len(payments) + len(transfers),
@@ -567,6 +654,7 @@ def main(argv=None) -> int:
             except ValueError as e:
                 raise SyncError("--since 要写成 YYYY-MM-DD") from e
         transfers = TransferWatch(config, log=log) if config.get("transfers", True) else None
+        reconcile = transfers is not None and bool(config.get("reconcile", True))
         if args.watch:
             if args.dry_run or args.learn or since is not None:
                 raise SyncError("--watch 不能和 --dry-run / --learn / --since 一起用")
@@ -582,6 +670,7 @@ def main(argv=None) -> int:
                     quiet_when_idle=True,
                     read_payments=payments.read,
                     read_transfers=transfers.read if transfers else None,
+                    reconcile=reconcile,
                 )
                 return transfers is not None and transfers.pending
 
@@ -601,6 +690,7 @@ def main(argv=None) -> int:
             learn=args.learn,
             log=log,
             read_transfers=settled(transfers) if transfers else None,
+            reconcile=reconcile,
         )
         return 0
     except SyncError as e:

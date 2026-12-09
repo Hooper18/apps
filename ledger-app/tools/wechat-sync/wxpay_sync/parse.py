@@ -9,11 +9,11 @@
   <display_name>     商户名（付给个人收款码时为空）
   <transaction_id>   交易号（唯一）
 
-另有 parse_transfer：聊天里的「微信转账」消息，见那个函数。
+另有 parse_daily_report：每天中午的「昨日记账日报」，对账用；parse_transfer：聊天里的「微信转账」消息。
 """
 
 import re
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 
 _YEN = "¥￥"
 _AMOUNT = r"([\d,]+(?:\.\d{1,2})?)"
@@ -159,6 +159,31 @@ def parse_pay_message(xml: str, create_time: int, tz: tzinfo | None = None):
         "date": when.strftime("%Y-%m-%d"),
         "occurred_at": when.isoformat(timespec="seconds"),
     }
+
+
+# 「昨日记账日报」正文的第一行，如「昨日支出¥72.69，共3笔」（繁体界面是「筆」）。
+# 偶尔只有「昨日支出¥72.69」、没有笔数（2026-12-03 那份，60 天里 57 份中的 1 份）。
+_REPORT_SPENT = re.compile(rf"^昨日支出\s*[{_YEN}]\s*{_AMOUNT}(?:\s*[，,]\s*共\s*(\d+)\s*[笔筆])?")
+
+
+def parse_daily_report(xml, create_time: int, tz: tzinfo | None = None):
+    """「微信支付」每天中午发的「昨日记账日报」→ {date, total, count}；不是日报就返回 None（不抛异常）。
+
+    date 是日报说的那一天：收到日报那天的前一天。total 是微信自己算的那天的支出（付款、转账、发红包都算）。
+    count 是笔数，日报里没写就是 None。
+    """
+    if not xml or "<des>" not in xml:
+        return None
+    for line in _node(xml, "des").splitlines():
+        m = _REPORT_SPENT.match(line.strip())
+        if m:
+            when = datetime.fromtimestamp(create_time, tz) if tz else datetime.fromtimestamp(create_time).astimezone()
+            return {
+                "date": (when.date() - timedelta(days=1)).isoformat(),
+                "total": _money(m.group(1)),
+                "count": int(m.group(2)) if m.group(2) else None,
+            }
+    return None
 
 
 _FEE = re.compile(rf"[{_YEN}]\s*{_AMOUNT}")

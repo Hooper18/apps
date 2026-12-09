@@ -7,6 +7,11 @@
   · WAL 里的页是同样的加密格式。
 
 这里不校验 HMAC，改为检查解密后的 SQLite 文件头：密钥不对或格式变了，头一定对不上。
+
+WAL 的格式（SQLite 标准）：32 字节文件头（魔数、版本、页大小、检查点序号、salt 两个数、校验和），
+后面一帧接一帧，每帧 24 字节帧头（页号、提交后的库页数——不是 0 就是提交帧、salt、校验和）+ 一页。
+做检查点后 WAL 从头重写：文件头换新 salt、检查点序号加一，新帧从第 0 帧开始盖，
+上一代没被盖到的帧还留在文件里，靠帧头里的 salt 区分是哪一代的。
 """
 
 import struct
@@ -24,6 +29,11 @@ WAL_FRAME_HEADER = 24
 
 class DecryptError(Exception):
     """解密失败：密钥不对、文件不完整，或者微信换了库格式。"""
+
+
+def decrypt_page(buf: bytes, pgno: int, key: bytes) -> bytes:
+    """解一页（主库或 WAL 里的都行），返回 4096 字节明文页（最后 80 字节保留区原样）。"""
+    return _decrypt_page(buf, pgno, key)
 
 
 def _decrypt_page(buf: bytes, pgno: int, key: bytes) -> bytes:
@@ -44,21 +54,65 @@ def _check_header(page1: bytes) -> None:
         )
 
 
-def _wal_frames(wal: bytes):
-    """按顺序产出 WAL 里有效的帧：(页号, 提交后的库页数, 加密页)。遇到旧 salt 的帧就停。"""
-    if len(wal) < WAL_HEADER:
-        return
-    magic, _version, page_size, _ckpt, salt1, salt2 = struct.unpack(">IIIIII", wal[:24])
+def wal_header(wal) -> tuple[bytes, int] | None:
+    """WAL 文件头里的 (salt, 检查点序号)。没有 WAL、太短或者头不对，返回 None。"""
+    if not wal or len(wal) < WAL_HEADER:
+        return None
+    magic, _version, page_size, ckpt = struct.unpack(">IIII", wal[:16])
     if magic not in WAL_MAGICS or page_size != PAGE_SIZE:
+        return None
+    return bytes(wal[16:24]), ckpt
+
+
+def wal_salt(wal) -> bytes | None:
+    """WAL 当前这一代的 salt（8 字节）。"""
+    header = wal_header(wal)
+    return header[0] if header else None
+
+
+def _frame_heads(wal, salt: bytes | None, start: int = 0):
+    """从第 start 帧起，连续产出带这个 salt 的帧头：(帧序号, 页号, 提交后的库页数, 帧在文件里的位置)。
+
+    遇到别的 salt（别的一代留下的帧）、页号为 0 或者文件到头就停。
+    """
+    if not wal or salt is None:
         return
-    off = WAL_HEADER
     step = WAL_FRAME_HEADER + PAGE_SIZE
+    index = start
+    off = WAL_HEADER + start * step
     while off + step <= len(wal):
-        pgno, db_size, fs1, fs2 = struct.unpack(">IIII", wal[off: off + 16])
-        if fs1 != salt1 or fs2 != salt2 or pgno == 0:
+        pgno, db_size = struct.unpack(">II", wal[off: off + 8])
+        if pgno == 0 or wal[off + 8: off + 16] != salt:
             return
-        yield pgno, db_size, wal[off + WAL_FRAME_HEADER: off + step]
+        yield index, pgno, db_size, off
+        index += 1
         off += step
+
+
+def wal_frames(wal, salt: bytes | None, start: int = 0):
+    """从第 start 帧起，连续产出带这个 salt 的帧：(帧序号, 页号, 提交后的库页数, 加密页)。"""
+    for index, pgno, db_size, off in _frame_heads(wal, salt, start):
+        yield index, pgno, db_size, wal[off + WAL_FRAME_HEADER: off + WAL_FRAME_HEADER + PAGE_SIZE]
+
+
+def count_frames(wal, salt: bytes | None, start: int = 0) -> int:
+    """从第 start 帧起，连续有几帧带这个 salt。"""
+    return sum(1 for _ in _frame_heads(wal, salt, start))
+
+
+def wal_committed(wal) -> int:
+    """当前这一代到最后一个提交帧为止有几帧。后面还没提交的帧（正在写的事务）不算。"""
+    committed = 0
+    for index, _pgno, db_size, _off in _frame_heads(wal, wal_salt(wal)):
+        if db_size:
+            committed = index + 1
+    return committed
+
+
+def _wal_frames(wal: bytes):
+    """按顺序产出 WAL 当前这一代的帧：(页号, 提交后的库页数, 加密页)。"""
+    for _index, pgno, db_size, page in wal_frames(wal, wal_salt(wal)):
+        yield pgno, db_size, page
 
 
 def decrypt_main(raw: bytes, key: bytes, expected_salt: bytes | None = None) -> bytes:

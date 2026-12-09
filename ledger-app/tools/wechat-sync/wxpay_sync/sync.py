@@ -1,11 +1,14 @@
-"""把电脑微信里「微信支付」的新付款推到口袋记账的后端入口。
+"""把电脑微信里的新付款（和自己转出去的转账）推到口袋记账的后端入口。
 
 用法（在 tools/wechat-sync 目录下）：
     .venv\\Scripts\\python -m wxpay_sync.sync              # 正常同步
     .venv\\Scripts\\python -m wxpay_sync.sync --dry-run    # 只打印要发什么，不发、不动游标
-    .venv\\Scripts\\python -m wxpay_sync.sync --since 2026-11-01   # 从这天起补发
+    .venv\\Scripts\\python -m wxpay_sync.sync --since 2026-11-01   # 从这天起补发（付款和转账都补）
     .venv\\Scripts\\python -m wxpay_sync.sync --learn      # 把全部历史付款发去「学习商户归类」，不入账
     .venv\\Scripts\\python -m wxpay_sync.sync --watch      # 常驻：盯着微信的库文件，一有变化就同步
+
+付款来自「微信支付」服务号的消息（biz_message_0.db）；转账来自聊天库（message_N.db，见 transfers.py）。
+config.json 里写 "transfers": false 就只同步付款。
 
 只读：原库文件只读取、不修改；解密在内存里完成，磁盘上不落明文。
 """
@@ -22,6 +25,7 @@ from datetime import datetime, tzinfo
 from . import store
 from .decrypt import DecryptError, apply_wal, decrypt_main
 from .parse import parse_pay_message
+from .transfers import TransferWatch
 
 # 每次都把游标之前这么久的付款重发一遍，由后端按交易号去重。
 # 原因：电脑关机期间的付款是开机后才同步进本地库的，时间戳却是付款当时，可能早于游标。
@@ -90,6 +94,21 @@ def http_post(url: str, token: str, payload: dict) -> dict:
         raise SyncError(f"连不上后端：{e}") from e
     except json.JSONDecodeError as e:
         raise SyncError("后端返回的不是 JSON") from e
+
+
+def _stamp(item: dict) -> int:
+    return int(datetime.fromisoformat(item["occurred_at"]).timestamp())
+
+
+def _file_sigs(paths, stat) -> tuple:
+    out = []
+    for p in paths:
+        try:
+            st = stat(p)
+            out.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            out.append(None)
+    return tuple(out)
 
 
 class MainCache:
@@ -188,11 +207,70 @@ def _read_payments(open_db, config: dict, since_ts: int, tz: tzinfo | None) -> l
         raise SyncError(str(e)) from e
 
 
+class PaymentsCache:
+    """常驻同步时记住上次从付款库读出的付款。
+
+    常驻时聊天库每来一条消息都会触发一次同步，付款库却难得变一次：付款库和它的 WAL 都没变，
+    就直接用上次读出的结果（这次起点更晚就从里面筛），连 WAL 都不用叠。
+    读的过程中文件变了就不留；为防万一，超过 max_age 秒也重新读一次。
+    """
+
+    def __init__(self, config: dict, open_db=open_wechat_db, *, clock=time.monotonic, stat=os.stat, max_age: float = 600.0):
+        self._config = config
+        self._open_db = open_db
+        self._clock = clock
+        self._stat = stat
+        self._max_age = max_age
+        self._items = None
+        self._sig = None
+        self._since = 0
+        self._tz = None
+        self._at = 0.0
+
+    def _sigs(self) -> tuple:
+        db = self._config["db_path"]
+        return _file_sigs((db, db + "-wal"), self._stat)
+
+    def read(self, since_ts: int, tz: tzinfo | None = None) -> list[dict]:
+        before = self._sigs()
+        if (
+            self._items is not None
+            and before == self._sig
+            and tz == self._tz
+            and since_ts >= self._since
+            and self._clock() - self._at < self._max_age
+        ):
+            return [p for p in self._items if _stamp(p) > since_ts]
+        items = _read_payments(self._open_db, self._config, since_ts, tz)
+        if self._sigs() == before:
+            self._items, self._sig, self._since, self._tz, self._at = items, before, since_ts, tz, self._clock()
+        else:
+            self._items = None  # 读的时候微信正在写：这次照用，但不留着
+        return items
+
+
+def settled(transfers: TransferWatch, attempts: int = 3, pause: float = 0.5, sleep=time.sleep):
+    """单次运行时读转账：撞上微信正在写聊天库就稍等再读，最多 attempts 次。"""
+
+    def read(since_ts: int, tz: tzinfo | None = None) -> list[dict]:
+        items = transfers.read(since_ts, tz)
+        for _ in range(attempts - 1):
+            if not transfers.pending:
+                break
+            sleep(pause)
+            items = transfers.read(since_ts, tz)
+        return items
+
+    return read
+
+
 def _load_state(path: str):
     try:
         with open(path, encoding="utf-8") as f:
             s = json.load(f)
         state = {"start": int(s["start"]), "cursor": int(s["cursor"])}
+        if s.get("transfer_start") is not None:
+            state["transfer_start"] = int(s["transfer_start"])
         if isinstance(s.get("sent"), list):
             state["sent"] = [str(x) for x in s["sent"]]
         return state
@@ -209,7 +287,8 @@ def _save_state(path: str, state: dict) -> None:
 
 def _describe(p: dict) -> str:
     note = f"（{p['note']}）" if p["note"] else ""
-    return f"  {p['occurred_at'][:16].replace('T', ' ')}  ¥{p['amount']}{note}  {p['merchant'] or '（无商户名）'}"
+    sign = "+" if p["type"] == "income" else ""
+    return f"  {p['occurred_at'][:16].replace('T', ' ')}  {sign}¥{p['amount']}{note}  {p['merchant'] or '（无商户名）'}"
 
 
 def _ago(seconds: float) -> str:
@@ -220,12 +299,21 @@ def _ago(seconds: float) -> str:
     return f"{seconds / 3600:.1f} 小时"
 
 
+def _check_config(config: dict, dry_run: bool = False) -> None:
+    needed = REQUIRED if dry_run else REQUIRED + REQUIRED_TO_SEND
+    missing = [k for k in needed if not config.get(k)]
+    if missing:
+        raise SyncError("config.json 缺少：" + "、".join(missing))
+
+
 def run(
     config: dict,
     *,
     now: int | None = None,
     post=http_post,
     open_db=open_wechat_db,
+    read_payments=None,
+    read_transfers=None,
     dry_run: bool = False,
     since: int | None = None,
     learn: bool = False,
@@ -234,10 +322,12 @@ def run(
     quiet_when_idle: bool = False,
     clock=time.time,
 ) -> dict:
-    needed = REQUIRED if dry_run else REQUIRED + REQUIRED_TO_SEND
-    missing = [k for k in needed if not config.get(k)]
-    if missing:
-        raise SyncError("config.json 缺少：" + "、".join(missing))
+    """同步一次。
+
+    read_payments / read_transfers 都是「(起点时间戳, 时区) → 记账条目列表」的函数：
+    不给 read_payments 就用 open_db 现打开付款库读；不给 read_transfers 就不管转账。
+    """
+    _check_config(config, dry_run)
     now = int(time.time()) if now is None else now
     state_path = config.get("state_path") or os.path.join(HERE, "state.json")
     state = _load_state(state_path)
@@ -258,56 +348,109 @@ def run(
         return {"found": len(payments), "sent": len(payload["items"]), "learned": learned}
 
     if state is None and since is None:
-        # 第一次运行：从现在开始记，不把历史付款灌进账本。
+        # 第一次运行：从现在开始记，不把历史付款（和转账）灌进账本。
         state = {"start": now, "cursor": now}
+        if read_transfers is not None:
+            state["transfer_start"] = now
         if not dry_run:
             _save_state(state_path, state)
-        log("首次运行：起点定在现在，之前的付款不入账。之后的付款下次运行开始同步。")
+        what = "付款和转账" if read_transfers is not None else "付款"
+        log(f"首次运行：起点定在现在，之前的{what}不入账。之后的{what}下次运行开始同步。")
         return {"found": 0, "sent": 0, "inserted": 0, "duplicates": 0}
 
     start = since if since is not None else state["start"]
     cursor = state["cursor"] if state else start
     read_from = max(start, cursor - OVERLAP_SECONDS) if since is None else since
 
-    payments = _read_payments(open_db, config, read_from, tz)
+    transfer_start = read_from_t = None
+    if read_transfers is not None:
+        known_start = state.get("transfer_start") if state else None
+        if since is not None:
+            transfer_start = since if known_start is None else min(since, known_start)
+            read_from_t = since
+        else:
+            # 以前只同步付款的 state.json 里没有这一项：转账从现在开始记，之前的不灌进账本
+            transfer_start = now if known_start is None else known_start
+            read_from_t = max(transfer_start, cursor - OVERLAP_SECONDS)
+
+    if read_payments is None:
+        def read_payments(since_ts, zone):
+            return _read_payments(open_db, config, since_ts, zone)
+
+    payments = read_payments(read_from, tz)
 
     if dry_run:
-        log(f"找到 {len(payments)} 笔付款（演练，不发送）：")
-        for p in payments:
+        transfers = read_transfers(read_from_t, tz) if read_transfers is not None else []
+        what = f"{len(payments)} 笔付款" + (f"、{len(transfers)} 笔转账" if read_transfers is not None else "")
+        log(f"找到 {what}（演练，不发送）：")
+        for p in payments + transfers:
             log(_describe(p))
-        return {"found": len(payments), "sent": 0, "inserted": 0, "duplicates": 0}
+        return {"found": len(payments) + len(transfers), "sent": 0, "inserted": 0, "duplicates": 0}
 
-    # 重发窗口里的付款大多上次已经发过、后端也确认过了：跳过，只发没见过的
+    # 重发窗口里的大多上次已经发过、后端也确认过了：跳过，只发没见过的
     acknowledged = list(state.get("sent", [])) if state else []
     known = set(acknowledged)
-    fresh = [p for p in payments if p["external_id"] not in known]
+    totals = {"inserted": 0, "duplicates": 0, "pushed": 0}
+    sent: list[dict] = []
 
-    inserted = duplicates = pushed = 0
-    for i in range(0, len(fresh), CHUNK):
-        chunk = fresh[i:i + CHUNK]
-        result = post(config["endpoint"], config["token"], build_payload(chunk))
-        if not result.get("ok"):
-            raise SyncError(f"后端拒绝了请求：{result.get('error')}")
-        inserted += int(result.get("inserted", 0))
-        duplicates += int(result.get("duplicates", 0))
-        pushed += int(result.get("pushed", 0) or 0)
-        acknowledged.extend(p["external_id"] for p in chunk)
+    def deliver(items):
+        fresh = [p for p in items if p["external_id"] not in known]
+        for i in range(0, len(fresh), CHUNK):
+            chunk = fresh[i:i + CHUNK]
+            result = post(config["endpoint"], config["token"], build_payload(chunk))
+            if not result.get("ok"):
+                raise SyncError(f"后端拒绝了请求：{result.get('error')}")
+            for k in totals:
+                totals[k] += int(result.get(k, 0) or 0)
+            ids = [p["external_id"] for p in chunk]
+            acknowledged.extend(ids)
+            known.update(ids)
+            sent.extend(chunk)
 
-    newest = max(
-        [cursor] + [int(datetime.fromisoformat(p["occurred_at"]).timestamp()) for p in payments]
-    )
-    new_state = {"start": min(start, state["start"]) if state else start, "cursor": newest}
-    if acknowledged:
-        new_state["sent"] = acknowledged[-SENT_KEEP:]
-    _save_state(state_path, new_state)
-    if fresh or not quiet_when_idle:
-        line = f"发送 {len(fresh)} 笔：新入账 {inserted}，已存在 {duplicates}"
-        if fresh:
-            # 用户要付完几秒内就收到提醒：记下推了几条、离最新那笔付款过了多久（微信的付款时间只精确到秒）
-            latest = max(datetime.fromisoformat(p["occurred_at"]).timestamp() for p in fresh)
-            line += f"，提醒 {pushed} 条，付款后 {_ago(max(0.0, clock() - latest))}"
+    def save(items):
+        new_state = {
+            "start": min(start, state["start"]) if state else start,
+            "cursor": max([cursor] + [_stamp(p) for p in items]),
+        }
+        if transfer_start is not None:
+            new_state["transfer_start"] = transfer_start
+        elif state and "transfer_start" in state:
+            new_state["transfer_start"] = state["transfer_start"]  # 这次没管转账：原样留着
+        if acknowledged:
+            new_state["sent"] = acknowledged[-SENT_KEEP:]
+        # 常驻时聊天库每来一条消息都会触发一次同步：没有变化就不重写 state.json
+        if new_state != state:
+            _save_state(state_path, new_state)
+
+    # 付款先发，再读转账：读聊天库有时要一两秒，不能让付款提醒等它
+    deliver(payments)
+    transfers = []
+    try:
+        if read_transfers is not None:
+            transfers = read_transfers(read_from_t, tz)
+            deliver(transfers)
+    except Exception:
+        save(payments)  # 付款已经发出去了，记下来；转账下次再发
+        raise
+    save(payments + transfers)
+
+    if sent or not quiet_when_idle:
+        line = f"发送 {len(sent)} 笔：新入账 {totals['inserted']}，已存在 {totals['duplicates']}"
+        n_transfers = sum(1 for p in sent if p.get("kind") == "transfer")
+        if n_transfers:
+            line += f"（含转账 {n_transfers} 笔）"
+        if sent:
+            # 用户要付完几秒内就收到提醒：记下推了几条、离最新那笔过了多久（微信的时间只精确到秒）
+            latest = max(_stamp(p) for p in sent)
+            line += f"，提醒 {totals['pushed']} 条，付款后 {_ago(max(0.0, clock() - latest))}"
         log(line)
-    return {"found": len(payments), "sent": len(fresh), "inserted": inserted, "duplicates": duplicates, "pushed": pushed}
+    return {
+        "found": len(payments) + len(transfers),
+        "sent": len(sent),
+        "inserted": totals["inserted"],
+        "duplicates": totals["duplicates"],
+        "pushed": totals["pushed"],
+    }
 
 
 def watch(
@@ -322,31 +465,44 @@ def watch(
     settle: float = 0.15,
     min_gap: float = 1.0,
     heartbeat: float = 600.0,
+    retry: float = 5.0,
+    retry_max: float = 300.0,
+    paths=None,
     max_loops: int | None = None,
 ) -> None:
-    """常驻：微信的库文件（或它的 WAL）一变就同步一次。
+    """常驻：盯着的文件一变就同步一次。
 
-    · poll      每隔多久看一眼文件修改时间（只是读两个文件的修改时间，很便宜）
+    · paths     返回要盯着哪些文件的函数，每一圈都重新问（聊天库可能新开分片）；默认是付款库和它的 WAL
+    · poll      每隔多久看一眼文件修改时间（只是读修改时间，很便宜）
     · settle    发现变化后等一小会儿再读，让微信把这一批写完
-    · min_gap   两次同步之间至少隔这么久（这个库里还有别的服务号消息，变得很勤）
+    · min_gap   两次同步之间至少隔这么久（库里还有别的消息，变得很勤）
     · heartbeat 文件一直没变也至少每隔这么久同步一次，兜底
-    2026-12-09 用户要「付完 3 秒内收到提醒」，从 2 秒 / 1.5 秒 / 5 秒调到现在这样：
-    配合 MainCache 每次同步只要零点几秒；读到写了一半的 WAL 会退回只用主库，等文件再变时补上。
+    · retry     同步失败后隔多久重试（连续失败就翻倍，最多 retry_max），不用等文件再变或者心跳
+    run_once 返回真值表示这次没读全（比如读聊天库时撞上微信在写），隔 min_gap 再跑一次。
+    2026-12-09 用户要「付完 3 秒内收到提醒」，poll / settle / min_gap 从 2 秒 / 1.5 秒 / 5 秒调到现在这样：
+    配合 MainCache / PaymentsCache 每次同步只要零点几秒；读到写了一半的 WAL 会退回只用主库，等文件再变时补上。
     同步出错只记日志，不退出。
     """
-    paths = [config["db_path"], config["db_path"] + "-wal"]
+    if paths is None:
+        fixed = [config["db_path"], config["db_path"] + "-wal"]
+
+        def paths():
+            return fixed
 
     def stamp():
         out = []
-        for p in paths:
+        for p in paths():
             try:
-                out.append(mtime(p))
+                out.append((p, mtime(p)))
             except OSError:
-                out.append(0)
+                out.append((p, 0))
         return tuple(out)
 
     last_stamp = None
     last_run = None
+    again = False
+    failures = 0
+    retry_at = None
     loops = 0
     while True:
         now = clock()
@@ -354,16 +510,23 @@ def watch(
         changed = current != last_stamp
         due = last_run is None or now - last_run >= heartbeat
         waited = last_run is None or now - last_run >= min_gap
-        if (changed and waited) or due:
+        retry_due = retry_at is not None and now >= retry_at
+        if ((changed or again) and waited) or due or retry_due:
             if changed and last_stamp is not None:
                 sleep(settle)
                 current = stamp()
+            again = False
             try:
-                run_once()
-            except SyncError as e:
-                log(f"失败：{e}")
+                again = bool(run_once())
+                failures = 0
+                retry_at = None
             except Exception as e:  # 常驻进程不能因为一次意外就退出
-                log(f"意外错误：{type(e).__name__}: {e}")
+                failures += 1
+                retry_at = clock() + min(retry * 2 ** (failures - 1), retry_max)
+                if isinstance(e, SyncError):
+                    log(f"失败：{e}")
+                else:
+                    log(f"意外错误：{type(e).__name__}: {e}")
             last_stamp = current
             last_run = clock()
         loops += 1
@@ -373,7 +536,7 @@ def watch(
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="把电脑微信里的微信支付付款同步到口袋记账")
+    ap = argparse.ArgumentParser(description="把电脑微信里的微信支付付款和转账同步到口袋记账")
     ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
     ap.add_argument("--dry-run", action="store_true", help="只打印，不发送，不动游标")
     ap.add_argument("--since", help="从这一天起（YYYY-MM-DD），覆盖起点")
@@ -403,21 +566,42 @@ def main(argv=None) -> int:
                 since = int(datetime.strptime(args.since, "%Y-%m-%d").astimezone().timestamp())
             except ValueError as e:
                 raise SyncError("--since 要写成 YYYY-MM-DD") from e
+        transfers = TransferWatch(config, log=log) if config.get("transfers", True) else None
         if args.watch:
             if args.dry_run or args.learn or since is not None:
                 raise SyncError("--watch 不能和 --dry-run / --learn / --since 一起用")
+            _check_config(config)
             log("开始盯着微信的库文件，变了就同步。Ctrl+C 退出。")
             cache = MainCache()  # 主库没变就不再整库解密
+            payments = PaymentsCache(config, lambda cfg: open_wechat_db(cfg, cache=cache))  # 付款库没变就不再读
 
             def run_once():
-                run(config, log=log, quiet_when_idle=True, open_db=lambda cfg: open_wechat_db(cfg, cache=cache))
+                run(
+                    config,
+                    log=log,
+                    quiet_when_idle=True,
+                    read_payments=payments.read,
+                    read_transfers=transfers.read if transfers else None,
+                )
+                return transfers is not None and transfers.pending
+
+            def paths():
+                own = [config["db_path"], config["db_path"] + "-wal"]
+                return own + (transfers.paths() if transfers else [])
 
             try:
-                watch(config, run_once=run_once, log=log)
+                watch(config, run_once=run_once, log=log, paths=paths)
             except KeyboardInterrupt:
                 log("已停止。")
             return 0
-        run(config, dry_run=args.dry_run, since=since, learn=args.learn, log=log)
+        run(
+            config,
+            dry_run=args.dry_run,
+            since=since,
+            learn=args.learn,
+            log=log,
+            read_transfers=settled(transfers) if transfers else None,
+        )
         return 0
     except SyncError as e:
         log(f"失败：{e}")

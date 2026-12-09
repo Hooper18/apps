@@ -99,3 +99,28 @@ NO_TX_NODE = pay_xml(
     transaction_id="",
     url="https://tenpay.wechatpay.cn/cgi-bin/mmpayweb-bin/jumpuserroll?trans_id=4500000999&accid=0000",
 )
+
+
+def transfer_xml(subtype, transfer_id="1000050001202612090000000001", fee="￥50.00", payer="",
+                 receiver="wxid_friend0001", memo=""):
+    """脱敏的聊天转账消息（appmsg type 2000），结构照真实消息抄的。
+
+    subtype：1 = 发起，3 = 对方已收款，4 = 退还。payer 为空表示老版本消息，没有付款人字段。
+    """
+    payer_node = f"<payer_username><![CDATA[{payer}]]></payer_username>" if payer else ""
+    return (
+        '<msg><appmsg appid="" sdkver=""><title><![CDATA[微信转账]]></title>'
+        f"<des><![CDATA[收到转账{fee.lstrip('￥¥')}元。如需收钱，请点此升级至最新版本]]></des>"
+        "<action></action><type>2000</type><content><![CDATA[]]></content>"
+        "<url><![CDATA[https://support.weixin.qq.com/cgi-bin/mmsupport-bin/readtemplate?t=page/common_page__upgrade]]></url>"
+        "<lowurl></lowurl><extinfo></extinfo>"
+        f"<wcpayinfo><paysubtype>{subtype}</paysubtype><feedesc><![CDATA[{fee}]]></feedesc>"
+        f"<transcationid><![CDATA[5300000000000000000000000000000{subtype}]]></transcationid>"
+        f"<transferid><![CDATA[{transfer_id}]]></transferid>"
+        "<invalidtime><![CDATA[1765400000]]></invalidtime>"
+        "<begintransfertime><![CDATA[1765313600]]></begintransfertime>"
+        "<effectivedate><![CDATA[1]]></effectivedate>"
+        f"<pay_memo><![CDATA[{memo}]]></pay_memo>"
+        f"<receiver_username><![CDATA[{receiver}]]></receiver_username>{payer_node}"
+        "</wcpayinfo></appmsg></msg>"
+    )

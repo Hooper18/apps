@@ -15,12 +15,14 @@ from wxpay_sync.decrypt import PAGE_SIZE, RESERVE, decrypt_main
 from wxpay_sync.sync import (
     OVERLAP_SECONDS,
     MainCache,
+    PaymentsCache,
     SyncError,
     build_learn_payload,
     build_payload,
     collect_payments,
     open_wechat_db,
     run,
+    settled,
     watch,
 )
 
@@ -58,6 +60,7 @@ class StoreTest(unittest.TestCase):
             (ts(10), samples.ZH_BALANCE_MYR, False),
             (ts(12), samples.DAILY_REPORT, True),
         ])
+        self.addCleanup(conn.close)
         rows = store.read_messages(conn, since_ts=ts(11))
         self.assertEqual([r[0] for r in rows], [ts(12), ts(14, 18)])
         self.assertIn("DEMO KITCHEN", rows[1][1])
@@ -87,6 +90,7 @@ class StoreTest(unittest.TestCase):
 
     def test_missing_table_raises_store_error(self):
         conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
         with self.assertRaises(store.StoreError):
             store.read_messages(conn, since_ts=0)
 
@@ -354,6 +358,96 @@ class RunTest(unittest.TestCase):
         self.go(now=ts(15, 23), log=lines.append, clock=lambda: ts(15, 1, 57) + 21 * 3600)
         self.assertIn("付款后 21.0 小时", lines[0])
 
+    def transfer(self, tid, when, amount="50.00"):
+        stamp = datetime.fromtimestamp(when, TZ8)
+        return {
+            "external_id": f"wxtransfer-{tid}", "type": "expense", "amount": amount, "currency": "CNY",
+            "merchant": "微信转账", "method": "", "note": "", "price_amount": "", "price_currency": "",
+            "date": stamp.strftime("%Y-%m-%d"), "occurred_at": stamp.isoformat(timespec="seconds"), "kind": "transfer",
+        }
+
+    def test_transfers_are_sent_together_with_payments(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0), "transfer_start": ts(14, 0)}, f)
+        asked = []
+
+        def read_transfers(since, tz):
+            asked.append(since)
+            return [self.transfer("T1", ts(15, 2))]
+
+        lines = []
+        self.go(now=ts(15, 3), read_transfers=read_transfers, log=lines.append)
+        # 付款先发、再读转账：读聊天库有时要一两秒，不能让付款提醒等它
+        self.assertEqual([[i["external_id"] for i in post[2]["items"]] for post in self.posts], [
+            ["4200000000202601010000000002", "1000050000202601010000000003"],
+            ["wxtransfer-T1"],
+        ])
+        self.assertNotIn("kind", self.posts[1][2]["items"][0])  # 只发后端认识的字段
+        self.assertEqual(asked, [ts(14, 0)])
+        self.assertIn("含转账 1 笔", lines[0])
+        self.assertEqual(self.state()["cursor"], ts(15, 2))
+        self.assertIn("wxtransfer-T1", self.state()["sent"])
+
+    def test_payments_already_sent_are_kept_when_sending_transfers_fails(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0), "transfer_start": ts(14, 0)}, f)
+
+        def post(url, token, payload):
+            if any(i["external_id"].startswith("wxtransfer-") for i in payload["items"]):
+                raise SyncError("HTTP 500")
+            return self.post(url, token, payload)
+
+        with self.assertRaises(SyncError):
+            self.go(now=ts(15, 3), post=post, read_transfers=lambda since, tz: [self.transfer("T1", ts(15, 2))])
+        self.assertEqual(self.state()["sent"], ["4200000000202601010000000002", "1000050000202601010000000003"])
+        self.assertEqual(self.state()["cursor"], ts(15, 1, 57))  # 没发出去的转账不算进游标
+
+    def test_transfers_start_from_when_they_were_switched_on(self):
+        # 以前只同步付款的 state.json 里没有 transfer_start：从这次起记，之前的转账不灌进账本
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0)}, f)
+        asked = []
+        self.go(now=ts(15, 3), read_transfers=lambda since, tz: asked.append(since) or [])
+        self.assertEqual(asked, [ts(15, 3)])
+        self.assertEqual(self.state()["transfer_start"], ts(15, 3))
+        self.go(now=ts(16, 3), read_transfers=lambda since, tz: asked.append(since) or [])
+        self.assertEqual(asked[-1], ts(15, 3))  # 之后取 max(transfer_start, 游标前 7 天)
+
+    def test_first_run_with_transfers_records_their_start_too(self):
+        self.go(now=ts(15, 2), read_transfers=lambda since, tz: [])
+        self.assertEqual(self.state(), {"start": ts(15, 2), "cursor": ts(15, 2), "transfer_start": ts(15, 2)})
+
+    def test_since_also_backfills_transfers(self):
+        asked = []
+        self.go(now=ts(15, 3), since=ts(9), read_transfers=lambda since, tz: asked.append(since) or [])
+        self.assertEqual(asked, [ts(9)])
+
+    def test_dry_run_lists_transfers_too(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0), "transfer_start": ts(14, 0)}, f)
+        lines = []
+        self.go(now=ts(15, 3), dry_run=True, log=lines.append,
+                read_transfers=lambda since, tz: [self.transfer("T1", ts(15, 2))])
+        self.assertEqual(self.posts, [])
+        self.assertTrue(any("微信转账" in line for line in lines))
+
+    def test_state_file_is_left_alone_when_nothing_changed(self):
+        # 常驻时聊天库每来一条消息都会触发一次同步：没有新东西就别每次都重写 state.json
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0)}, f)
+        self.go(now=ts(15, 3))
+        os.utime(self.state_path, (1, 1))
+        self.go(now=ts(15, 4), quiet_when_idle=True)
+        self.assertEqual(os.stat(self.state_path).st_mtime, 1)
+
+    def test_payments_can_come_from_a_reader_instead_of_opening_the_database(self):
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({"start": ts(14, 0), "cursor": ts(14, 0)}, f)
+        asked = []
+        self.go(now=ts(15, 3), read_payments=lambda since, tz: asked.append(since) or [])
+        self.assertEqual(asked, [ts(14, 0)])
+        self.assertEqual(self.opened, [])
+
 
 class MainCacheTest(unittest.TestCase):
     """常驻同步时，主库文件没变就不再整库解密（86MB 要 0.5 秒），只叠 WAL。"""
@@ -419,6 +513,115 @@ class MainCacheTest(unittest.TestCase):
         self.now = 601.0
         cache.get(self.path, KEY, SALT)
         self.assertEqual(self.calls, 2)
+
+
+class PaymentsCacheTest(unittest.TestCase):
+    """常驻时付款库没变就不再读：聊天库每来一条消息都会触发一次同步，付款库却很少变。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "biz_message_0.db")
+        for path in (self.db, self.db + "-wal"):
+            with open(path, "wb") as f:
+                f.write(b"x")
+        self.config = {"db_path": self.db}
+        self.conn = make_conn([(ts(14, 13, 15), samples.EN_CARD_MYR, True), (ts(15, 1, 57), samples.EN_PERSONAL, True)])
+        self.opens = 0
+        self.now = 0.0
+
+    def tearDown(self):
+        self.conn.close()
+        for name in os.listdir(self.dir):
+            os.remove(os.path.join(self.dir, name))
+        os.rmdir(self.dir)
+
+    def open_db(self, config):
+        self.opens += 1
+        conn = sqlite3.connect(":memory:")
+        conn.deserialize(self.conn.serialize())
+        return conn
+
+    def cache(self, open_db=None, **kw):
+        return PaymentsCache(self.config, open_db or self.open_db, clock=lambda: self.now, **kw)
+
+    def wechat_writes(self):
+        with open(self.db + "-wal", "ab") as f:
+            f.write(b"more")
+
+    def test_reuses_what_it_read_while_the_files_are_unchanged(self):
+        cache = self.cache()
+        first = cache.read(ts(14), TZ8)
+        self.assertEqual(cache.read(ts(14), TZ8), first)
+        self.assertEqual(len(first), 2)
+        self.assertEqual(self.opens, 1)
+
+    def test_reads_again_after_the_wal_changes(self):
+        cache = self.cache()
+        cache.read(ts(14), TZ8)
+        self.wechat_writes()
+        cache.read(ts(14), TZ8)
+        self.assertEqual(self.opens, 2)
+
+    def test_a_later_start_is_served_from_what_was_read(self):
+        cache = self.cache()
+        cache.read(ts(14), TZ8)
+        self.assertEqual([p["merchant"] for p in cache.read(ts(15, 0), TZ8)], ["李四"])
+        self.assertEqual(self.opens, 1)
+
+    def test_an_earlier_start_reads_again(self):
+        cache = self.cache()
+        cache.read(ts(15), TZ8)
+        cache.read(ts(14), TZ8)
+        self.assertEqual(self.opens, 2)
+
+    def test_does_not_keep_what_was_read_while_the_files_were_changing(self):
+        def open_db(config):
+            self.wechat_writes()  # 读的时候微信又写了一笔
+            return self.open_db(config)
+
+        cache = self.cache(open_db)
+        cache.read(ts(14), TZ8)
+        cache.read(ts(14), TZ8)
+        self.assertEqual(self.opens, 2)
+
+    def test_refreshes_after_max_age(self):
+        cache = self.cache(max_age=600.0)
+        cache.read(ts(14), TZ8)
+        self.now = 601.0
+        cache.read(ts(14), TZ8)
+        self.assertEqual(self.opens, 2)
+
+
+class SettledTest(unittest.TestCase):
+    """单次运行读转账：读的时候撞上微信在写聊天库，就稍等再读几次。"""
+
+    def test_reads_again_while_a_read_raced_with_a_write(self):
+        results = [([], True), ([], True), (["T1"], False)]
+
+        class Fake:
+            pending = False
+
+            def read(self, since, tz=None):
+                items, Fake.pending = results.pop(0)
+                return items
+
+        sleeps = []
+        read = settled(Fake(), attempts=3, pause=0.5, sleep=sleeps.append)
+        self.assertEqual(read(0, None), ["T1"])
+        self.assertEqual(sleeps, [0.5, 0.5])
+
+    def test_gives_up_after_a_few_tries(self):
+        calls = []
+
+        class Fake:
+            pending = True
+
+            def read(self, since, tz=None):
+                calls.append(since)
+                return []
+
+        self.assertEqual(settled(Fake(), attempts=3, sleep=lambda s: None)(0, None), [])
+        self.assertEqual(len(calls), 3)
 
 
 class OpenWechatDbTest(unittest.TestCase):
@@ -564,6 +767,48 @@ class WatchTest(unittest.TestCase):
         self.go(400)
         self.assertEqual(len(self.runs), 2)
         self.assertLessEqual(self.runs[1] - changed_at, 0.5)
+
+    def test_a_failed_sync_is_retried_soon_without_waiting_for_the_heartbeat(self):
+        calls = []
+
+        def run_once():
+            calls.append(self.now)
+            if len(calls) == 1:
+                raise SyncError("连不上后端")
+
+        self.go(60, run_once=run_once, poll=1.0, heartbeat=600.0, retry=5.0)
+        self.assertEqual(len(calls), 2)
+        self.assertLessEqual(calls[1] - calls[0], 6.5)
+
+    def test_repeated_failures_back_off(self):
+        calls = []
+
+        def run_once():
+            calls.append(self.now)
+            raise SyncError("连不上后端")
+
+        self.go(200, run_once=run_once, poll=1.0, heartbeat=10_000.0, retry=5.0, retry_max=40.0)
+        gaps = [round(b - a) for a, b in zip(calls, calls[1:])]
+        self.assertEqual(gaps[:4], [5, 10, 20, 40])
+        self.assertTrue(all(g <= 41 for g in gaps), gaps)
+
+    def test_runs_again_shortly_when_the_last_run_asks_for_it(self):
+        # 读聊天库时微信正在写，这次没读全：隔 min_gap 再跑一次，不用等文件再变
+        calls = []
+
+        def run_once():
+            calls.append(self.now)
+            return len(calls) == 1
+
+        self.go(30, run_once=run_once, poll=1.0, min_gap=2.0, heartbeat=600.0)
+        self.assertEqual(len(calls), 2)
+        self.assertLessEqual(calls[1] - calls[0], 3.0)
+
+    def test_watches_the_extra_paths_it_is_given(self):
+        self.mtimes["chat"] = 1.0
+        self.pending_change = (1010.0, "chat", 2.0)
+        self.go(80, paths=lambda: ["db", "db-wal", "chat"])
+        self.assertEqual(len(self.runs), 2)
 
 
 if __name__ == "__main__":

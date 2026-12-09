@@ -8,6 +8,8 @@
   <des>              多行文字：扣款方式、标价、汇率……
   <display_name>     商户名（付给个人收款码时为空）
   <transaction_id>   交易号（唯一）
+
+另有 parse_transfer：聊天里的「微信转账」消息，见那个函数。
 """
 
 import re
@@ -156,4 +158,35 @@ def parse_pay_message(xml: str, create_time: int, tz: tzinfo | None = None):
         "price_currency": price_currency,
         "date": when.strftime("%Y-%m-%d"),
         "occurred_at": when.isoformat(timespec="seconds"),
+    }
+
+
+_FEE = re.compile(rf"[{_YEN}]\s*{_AMOUNT}")
+
+
+def parse_transfer(xml):
+    """聊天里的一条「微信转账」消息 → dict；不是转账或缺东西就返回 None（不抛异常）。
+
+    用得到的节点都在 <wcpayinfo> 里（2026-12-09 对真实消息核对过）：
+      <paysubtype>        1 = 发起，3 = 对方已收款，4 = 退还
+      <feedesc>           金额，如 ￥99.99（转账只有人民币）
+      <transferid>        这笔转账的编号，发起 / 收款 / 退还几条消息里都一样
+      <payer_username>    付款人微信号（老版本的消息里没有）
+      <receiver_username> 收款人微信号
+      <pay_memo>          转账说明
+    """
+    if not xml or "<wcpayinfo>" not in xml:
+        return None
+    transfer_id = _node(xml, "transferid")
+    subtype = _node(xml, "paysubtype")
+    m = _FEE.search(_node(xml, "feedesc"))
+    if not transfer_id or not subtype or not m:
+        return None
+    return {
+        "transfer_id": transfer_id,
+        "subtype": subtype,
+        "amount": _money(m.group(1)),
+        "payer": _node(xml, "payer_username"),
+        "receiver": _node(xml, "receiver_username"),
+        "memo": _node(xml, "pay_memo"),
     }

@@ -197,6 +197,18 @@ describe('pickCategory', () => {
   it('returns null when the user has no category of that type', () => {
     expect(pickCategory({ type: 'transfer', merchant: '', hint: '' }, cats, rules)).toBeNull()
   })
+
+  it('ignores a remembered category for generic names like 微信转账, so they still wait for review', () => {
+    // 电脑同步记的微信转账、退还、对账差额都叫这几个名字：一笔归「三餐」不代表下一笔也是
+    const generic = new Map([['微信转账', 'c-food'], ['微信转账退还', 'c-food'], ['微信对账差额', 'c-food']])
+    for (const merchant of ['微信转账', ' 微信转账退还 ', '微信对账差额']) {
+      expect(pickCategory({ type: 'expense', merchant, hint: '' }, cats, generic)).toEqual({
+        category_id: 'c-other',
+        needs_review: true,
+        via: 'fallback',
+      })
+    }
+  })
 })
 
 describe('describeTx', () => {
@@ -381,6 +393,11 @@ describe('learnRules', () => {
     const items = [item('MINI MART', '2026-10-01', 2.3), item('MINI MART', '2026-10-02', 5), item('MINI MART', '2026-10-03', 7)]
     const txs = [tx('2026-10-01', 2.3, 'CNY', 'c-food'), tx('2026-10-02', 5, 'CNY', 'c-daily'), tx('2026-10-03', 7, 'CNY', 'c-daily')]
     expect(learnRules(items, txs, cats, new Set())).toEqual([{ merchant_key: 'MINI MART', category_id: 'c-daily' }])
+  })
+
+  it('never learns a generic name like 微信转账', () => {
+    const rules = learnRules([item('微信转账', '2026-10-03', 6.52)], [tx('2026-10-03', 6.52, 'CNY', 'c-daily')], cats, new Set())
+    expect(rules).toEqual([])
   })
 
   it('skips a tie', () => {

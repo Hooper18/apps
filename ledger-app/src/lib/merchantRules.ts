@@ -14,8 +14,15 @@ export function merchantKey(name: string | null | undefined): string {
 }
 
 /**
+ * 太笼统、不能当「这家商户归哪类」记的名字（merchantKey 归一过的样子）。
+ * 电脑同步记的微信转账、退还和对账差额都叫这几个名字：一笔转账归「房租」不代表下一笔也是。
+ * 必须和后端 supabase/functions/ingest/logic.ts 的 GENERIC_MERCHANTS 保持一致。
+ */
+export const GENERIC_MERCHANTS: ReadonlySet<string> = new Set(['微信转账', '微信转账退还', '微信对账差额'])
+
+/**
  * 记住「这个商户归这个类目」。走离线队列，没网时先存着。
- * 返回是否真的记了（没有商户名或类目时不记）。
+ * 返回是否真的记了（没有商户名或类目、或者名字太笼统时不记）。
  */
 export function rememberMerchant(
   userId: string,
@@ -23,7 +30,7 @@ export function rememberMerchant(
   categoryId: string,
 ): boolean {
   const key = merchantKey(merchant)
-  if (!key || !categoryId) return false
+  if (!key || !categoryId || GENERIC_MERCHANTS.has(key)) return false
   outbox.enqueue({
     op: 'upsert',
     table: 'merchant_rules',

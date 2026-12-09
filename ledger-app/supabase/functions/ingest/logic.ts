@@ -106,6 +106,13 @@ export function merchantKey(name: unknown): string {
   return name.trim().replace(/\s+/g, ' ').toUpperCase()
 }
 
+/**
+ * 太笼统、不能当「这家商户归哪类」用的名字（已经是 merchantKey 归一过的样子）。
+ * 电脑同步记的微信转账、退还和对账差额都叫这几个名字：一笔转账归「房租」不代表下一笔也是。
+ * 这些名字既不按记忆选类目（照样标待分类），也不学。客户端 src/lib/merchantRules.ts 有同一份名单。
+ */
+export const GENERIC_MERCHANTS: ReadonlySet<string> = new Set(['微信转账', '微信转账退还', '微信对账差额'])
+
 function localDate(d: Date, tzOffsetMinutes: number): string {
   return new Date(d.getTime() + tzOffsetMinutes * 60_000).toISOString().slice(0, 10)
 }
@@ -139,7 +146,7 @@ export function pickCategory(
   if (sameType.length === 0) return null
 
   const key = merchantKey(tx.merchant)
-  const ruled = key ? rules.get(key) : undefined
+  const ruled = key && !GENERIC_MERCHANTS.has(key) ? rules.get(key) : undefined
   if (ruled && sameType.some((c) => c.id === ruled)) {
     return { category_id: ruled, needs_review: false, via: 'rule' }
   }
@@ -302,7 +309,7 @@ export function learnRules(
   const votes = new Map<string, Map<string, number>>()
   for (const item of items) {
     const key = merchantKey(item.merchant)
-    if (!key || existingKeys.has(key)) continue
+    if (!key || existingKeys.has(key) || GENERIC_MERCHANTS.has(key)) continue
     const matched = new Set<string>()
     for (const a of item.amounts) {
       for (const c of index.get(`${item.date}|${a.currency}|${a.cents}`) ?? []) matched.add(c)

@@ -4,7 +4,8 @@ vi.mock('./sync', () => ({
   sync: vi.fn(() => Promise.resolve()),
 }))
 
-import { merchantKey, rememberMerchant } from './merchantRules'
+import { GENERIC_MERCHANTS as BACKEND_GENERIC_MERCHANTS } from '../../supabase/functions/ingest/logic'
+import { GENERIC_MERCHANTS, merchantKey, rememberMerchant } from './merchantRules'
 import * as outbox from './outbox'
 import { sync } from './sync'
 
@@ -36,6 +37,18 @@ describe('rememberMerchant', () => {
     })
     expect(typeof entries[0].row?.updated_at).toBe('string')
     expect(sync).toHaveBeenCalledTimes(1)
+  })
+
+  it('微信转账、退还、对账差额这种笼统的名字不记：一笔转账归哪类不代表下一笔也是', () => {
+    expect(rememberMerchant('user-1', '微信转账', 'cat-food')).toBe(false)
+    expect(rememberMerchant('user-1', ' 微信转账退还 ', 'cat-food')).toBe(false)
+    expect(rememberMerchant('user-1', '微信对账差额', 'cat-food')).toBe(false)
+    expect(outbox.list()).toHaveLength(0)
+    expect(sync).not.toHaveBeenCalled()
+  })
+
+  it('笼统名单和后端那份一模一样（两边各存一份，改一边忘了另一边就会对不上）', () => {
+    expect([...GENERIC_MERCHANTS].sort()).toEqual([...BACKEND_GENERIC_MERCHANTS].sort())
   })
 
   it('没有商户名或类目时什么都不做', () => {

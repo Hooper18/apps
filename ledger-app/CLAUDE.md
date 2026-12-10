@@ -250,6 +250,7 @@ React + Supabase 的多币种在线记账 PWA。前身：仓库根目录 `financ
 - **CI**：`.github/workflows/ci.yml`（仓库根），push/PR 跑 vitest → build → playwright，失败时上传 playwright-report artifact。
 
 ## 历史修复记录（按时间倒序，便于回溯）
+- (2026-12-10) 换新图标「余额环」（11-17 用户定稿的 A 版）：图形在 `design/icons/ring.cjs` 的 `ringA`，在 `ledger-app` 目录下 `node design/icons/export.cjs` 一次导出全部尺寸。`public/icons/apple-touch-icon.png`（180，方形、不带圆角、不带透明）专给 iPhone 主屏幕，圆角由系统裁；`pwa-192/512` 带圆角给浏览器；`pwa-maskable` 给安卓；安卓壳 `mipmap-*` 一起换了（APK 要另外打包）。登录页图标也用 `apple-touch-icon.png`（CSS 裁圆角）。**iPhone 上已经添加的主屏幕图标不会自己换**，要删掉重新「添加到主屏幕」，删之前先确认同步完。渲染出来的对比图不进仓库（`design/icons/.gitignore`）。
 - (2026-05-30) 转账可选转入(+)/转出(-)：UI toggle + `transactions.direction` 列 + 客户端向后兼容（非转账不带字段）
 - (2026-05-30) 修生产 schema 漂移：`transactions_type_check` / `categories_type_check` 原本不允许 `'transfer'`，002 迁移 DROP+ADD 重建
 - (2026-05-29) 修首次记账 22P02：`useCategories.seedDefaults` 自动 seed 默认分类拿真 UUID 再 insert
@@ -261,7 +262,7 @@ React + Supabase 的多币种在线记账 PWA。前身：仓库根目录 `financ
 - 日历今日高亮 UTC 偏移修复
 - 配置 Resend SMTP（smtp.resend.com:465，发件人 onboarding@resend.dev "口袋记账"）
 - 货币定义统一收口到 `types/index.ts`，新增 MOP
-- PWA 图标：红底白字"记账"，含 192/512/maskable 三个 PNG
+- PWA 图标：红底白字"记账"，含 192/512/maskable 三个 PNG（2026-12-10 已换成余额环，见上）
 - 全局滚动：html/body/#root 加 `height:100%; overflow:hidden`；Layout 用 `h-dvh`
 - BottomNav 从 `fixed` 改为正常流（`shrink-0`），Layout main 去掉 `pb-16`（**2026-11-12 起已作废**：现在是浮动标签栏，见上面「界面与安全区」）
 - 删除首页底部"+ 记一笔"文字按钮（保留导航栏 + 圆形按钮）

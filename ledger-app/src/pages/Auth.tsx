@@ -111,7 +111,7 @@ export default function Auth() {
         </button>
       </div>
       <div className="shrink-0 px-6 pt-6 pb-8 text-center">
-        <img src="/icons/pwa-192.png" alt="" className="w-[76px] h-[76px] rounded-[18px] mx-auto mb-4" />
+        <img src="/icons/apple-touch-icon.png" alt="" className="w-[76px] h-[76px] rounded-[18px] mx-auto mb-4" />
         <h1 className="text-[28px] leading-[34px] font-bold text-gray-900">{t('appName')}</h1>
       </div>
 
